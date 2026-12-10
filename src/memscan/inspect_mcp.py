@@ -47,6 +47,7 @@ MAX_MESSAGE = 4 * 1024 * 1024  # one JSON-RPC message
 MAX_ITEMS = 1000  # tools + prompts + resources per server
 MAX_PAGES = 25
 MAX_TEXT = 64 * 1024  # one description
+EXIT_GRACE = 1.0  # seconds to let a server that closed stdout finish exiting before reporting why
 LOCK_NAME = ".memscan-tools.json"
 LOCK_VERSION = 1
 S = Severity
@@ -212,7 +213,8 @@ class StdioSession(_Session):
         self.next_id = 0
         assert self.proc.stdout is not None and self.proc.stderr is not None
         threading.Thread(target=self._read, args=(self.proc.stdout,), daemon=True).start()
-        threading.Thread(target=self._drain, args=(self.proc.stderr,), daemon=True).start()
+        self.stderr_reader = threading.Thread(target=self._drain, args=(self.proc.stderr,), daemon=True)
+        self.stderr_reader.start()
 
     def _read(self, stream: IO[bytes]) -> None:
         try:
@@ -242,8 +244,14 @@ class StdioSession(_Session):
             raise InspectError(f"the server closed its input ({self._why_exited()})") from e
 
     def _why_exited(self) -> str:
-        tail = self.stderr_tail.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
+        # Closing stdout and exiting are separate events: the reader can see EOF before the process has been reaped
+        # (routinely on Linux) and before the last of stderr has been read. Allow a moment for both.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.proc.wait(timeout=EXIT_GRACE)
         code = self.proc.poll()
+        if code is not None:
+            self.stderr_reader.join(timeout=EXIT_GRACE)
+        tail = self.stderr_tail.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
         return (f"exit code {code}" if code is not None else "still running") + (
             f": {visible(tail[0], 200)}" if tail[0] else ""
         )
