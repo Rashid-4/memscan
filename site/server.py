@@ -1,0 +1,367 @@
+"""Serve the built memscan site and its early-access API. Standard library only.
+
+    python -P site/server.py                          # http://127.0.0.1:8000, data in site/waitlist.sqlite3
+    python -P site/server.py --host 0.0.0.0 --port 8080 --db /data/waitlist.sqlite3 --trust-proxy
+    python -P site/server.py export --db /data/waitlist.sqlite3 > waitlist.csv
+
+Run it behind a TLS-terminating reverse proxy in production (Caddy, nginx, a platform load balancer).
+Security headers come from dist/_headers, the same file Netlify and Cloudflare Pages read.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import csv
+import hashlib
+import hmac
+import http.server
+import json
+import mimetypes
+import os
+import re
+import secrets
+import signal
+import sqlite3
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+SITE = Path(__file__).resolve().parent
+MAX_BODY = 4096
+TEAM_SIZES = {"", "1–10", "11–50", "51–200", "201–1000", "More than 1000"}
+TOOLS = {"claude-code", "cursor", "copilot", "codex", "windsurf", "gemini", "other"}
+EMAIL = re.compile(
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@"
+    r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
+)
+TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".json": "application/json",
+    ".wasm": "application/wasm",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8",
+    ".xml": "application/xml",
+    ".zip": "application/zip",
+}
+COMPRESSIBLE = {".html", ".css", ".js", ".mjs", ".json", ".wasm", ".svg", ".txt", ".xml"}
+
+
+def parse_headers_file(path: Path) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Read a Netlify-style _headers file: a path pattern line, then indented 'Name: value' lines."""
+    rules: list[tuple[str, list[tuple[str, str]]]] = []
+    if not path.exists():
+        return rules
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw[0].isspace():
+            rules.append((raw.strip(), []))
+        elif rules and ":" in raw:
+            name, value = raw.strip().split(":", 1)
+            rules[-1][1].append((name.strip(), value.strip()))
+    return rules
+
+
+def headers_for(rules: list[tuple[str, list[tuple[str, str]]]], url_path: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for pattern, headers in rules:
+        if pattern == url_path or (pattern.endswith("*") and url_path.startswith(pattern[:-1])):
+            out.update(dict(headers))
+    return out
+
+
+class RateLimiter:
+    """At most `limit` events per key per `window` seconds. Keys are salted hashes kept only in memory."""
+
+    def __init__(self, limit: int = 5, window: float = 600.0):
+        self.limit, self.window = limit, window
+        self.salt = secrets.token_bytes(32)
+        self.events: dict[str, deque[float]] = {}
+        self.lock = threading.Lock()
+        self.last_purge = time.monotonic()
+
+    def key(self, ip: str) -> str:
+        return hmac.new(self.salt, ip.encode(), hashlib.sha256).hexdigest()
+
+    def allow(self, ip: str) -> bool:
+        now = time.monotonic()
+        k = self.key(ip)
+        with self.lock:
+            # Forget hashes once their window has passed (the privacy page promises minutes, not days),
+            # and bound memory under a flood.
+            if now - self.last_purge > self.window or len(self.events) > 50_000:
+                self.events = {key: q for key, q in self.events.items() if q and now - q[-1] < self.window}
+                self.last_purge = now
+            q = self.events.setdefault(k, deque())
+            while q and now - q[0] > self.window:
+                q.popleft()
+            if len(q) >= self.limit:
+                return False
+            q.append(now)
+            return True
+
+
+class Store:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.lock = threading.Lock()
+        with self.lock:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS waitlist ("
+                " email TEXT PRIMARY KEY, company TEXT NOT NULL, team_size TEXT NOT NULL, tools TEXT NOT NULL,"
+                " created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+            )
+
+    def add(self, entry: dict[str, Any]) -> bool:
+        """Insert or update. Returns True for a new email."""
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self.lock:
+            existed = self.db.execute("SELECT 1 FROM waitlist WHERE email = ?", (entry["email"],)).fetchone()
+            self.db.execute(
+                "INSERT INTO waitlist (email, company, team_size, tools, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(email) DO UPDATE SET"
+                " company = excluded.company, team_size = excluded.team_size, tools = excluded.tools,"
+                " updated_at = excluded.updated_at",
+                (entry["email"], entry["company"], entry["team_size"], ",".join(entry["tools"]), now, now),
+            )
+        return existed is None
+
+    def close(self) -> None:
+        with self.lock:
+            self.db.close()
+
+    def rows(self) -> list[tuple[Any, ...]]:
+        with self.lock:
+            return self.db.execute(
+                "SELECT email, company, team_size, tools, created_at, updated_at FROM waitlist ORDER BY created_at"
+            ).fetchall()
+
+
+def validate(body: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(body, dict):
+        return None, "Send a JSON object."
+    email = body.get("email")
+    if not isinstance(email, str) or not EMAIL.match(email.strip()):
+        return None, "Enter a valid email address."
+    company = body.get("company", "")
+    team_size = body.get("team_size", "")
+    tools = body.get("tools", [])
+    if not isinstance(company, str) or len(company) > 120:
+        return None, "Company must be 120 characters or fewer."
+    if team_size not in TEAM_SIZES:
+        return None, "Choose a team size from the list."
+    if not isinstance(tools, list) or not all(isinstance(t, str) and t in TOOLS for t in tools) or len(tools) > 10:
+        return None, "Choose agents from the list."
+    clean_company = "".join(c for c in company.strip() if c.isprintable())
+    return {
+        "email": email.strip().lower(),
+        "company": clean_company,
+        "team_size": team_size,
+        "tools": sorted(set(tools)),
+    }, None
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "memscan-site"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    # Set on the class by make_server().
+    dist: Path
+    header_rules: list[tuple[str, list[tuple[str, str]]]]
+    store: Store
+    limiter: RateLimiter
+    trust_proxy: bool
+
+    # ---- helpers
+    def client_ip(self) -> str:
+        if self.trust_proxy:
+            forwarded = self.headers.get("X-Forwarded-For", "")
+            if forwarded:
+                return forwarded.split(",")[0].strip()
+        return self.client_address[0]
+
+    def send(
+        self, status: int, body: bytes, content_type: str, extra: dict[str, str] | None = None, head_only: bool = False
+    ) -> None:
+        self.send_response(status)
+        headers = headers_for(self.header_rules, "/*")
+        headers.update(extra or {})
+        headers["Content-Type"] = content_type
+        headers["Content-Length"] = str(len(body))
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def send_json(self, status: int, obj: dict[str, Any]) -> None:
+        self.send(status, json.dumps(obj).encode(), "application/json", {"Cache-Control": "no-store"})
+
+    def log_message(self, format: str, *args: Any) -> None:
+        sys.stderr.write(f"{self.log_date_time_string()} {self.client_ip()} {format % args}\n")
+
+    # ---- static files
+    def resolve(self, url_path: str) -> Path | None:
+        path = unquote(url_path)
+        if "\x00" in path or "\\" in path:
+            return None
+        parts = [p for p in path.split("/") if p]
+        if any(p in (".", "..") or (p.startswith(".") and p != ".well-known") for p in parts):
+            return None
+        target = self.dist.joinpath(*parts)
+        if target.is_dir():
+            if not path.endswith("/"):
+                return None  # serve_static redirects /docs to the canonical /docs/
+            target = target / "index.html"
+        try:
+            real = target.resolve(strict=True)
+            real.relative_to(self.dist)
+        except (OSError, ValueError):
+            return None
+        return real if real.is_file() else None
+
+    def serve_static(self, head_only: bool) -> None:
+        url_path = urlsplit(self.path).path or "/"
+        target = self.resolve(url_path)
+        if target is None and not url_path.endswith("/") and (self.dist / url_path.lstrip("/")).is_dir():
+            self.send(308, b"", "text/plain", {"Location": url_path + "/"}, head_only)
+            return
+        status = 200
+        if target is None:
+            status, target = 404, self.dist / "404.html"
+        ext = target.suffix.lower()
+        content_type = TYPES.get(ext) or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        extra = headers_for(self.header_rules, url_path)
+        extra.pop("Content-Security-Policy", None)  # sent by send() from the /* rule
+        if ext == ".html":
+            extra.setdefault("Cache-Control", "no-cache")
+        gz = target.with_name(target.name + ".gz")
+        if ext in COMPRESSIBLE and gz.exists() and "gzip" in self.headers.get("Accept-Encoding", ""):
+            body = gz.read_bytes()
+            extra["Content-Encoding"] = "gzip"
+            extra["Vary"] = "Accept-Encoding"
+        else:
+            body = target.read_bytes()
+        self.send(status, body, content_type, extra, head_only)
+
+    # ---- methods
+    def do_GET(self) -> None:
+        if urlsplit(self.path).path == "/api/health":
+            self.send_json(200, {"ok": True})
+            return
+        self.serve_static(head_only=False)
+
+    def do_HEAD(self) -> None:
+        self.serve_static(head_only=True)
+
+    def do_POST(self) -> None:
+        if urlsplit(self.path).path != "/api/waitlist":
+            self.send_json(404, {"error": "Not found."})
+            return
+        origin = self.headers.get("Origin")
+        host = self.headers.get("Host", "")
+        if origin and urlsplit(origin).netloc != host:
+            self.send_json(403, {"error": "Cross-site requests are not accepted."})
+            return
+        if not self.headers.get("Content-Type", "").startswith("application/json"):
+            self.send_json(415, {"error": "Send JSON."})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self.send_json(411, {"error": "Content-Length is required."})
+            return
+        if length < 0 or length > MAX_BODY:
+            self.send_json(413, {"error": "Request too large."})
+            return
+        if not self.limiter.allow(self.client_ip()):
+            self.send_json(429, {"error": "Too many requests. Wait a few minutes."})
+            return
+        try:
+            body = json.loads(self.rfile.read(length) or b"null")
+        except ValueError:
+            self.send_json(400, {"error": "The request body isn't valid JSON."})
+            return
+        if isinstance(body, dict) and body.get("website"):
+            self.send_json(201, {"ok": True})  # honeypot: look successful, store nothing
+            return
+        entry, error = validate(body)
+        if entry is None:
+            self.send_json(422, {"error": error})
+            return
+        created = self.store.add(entry)
+        self.send_json(201 if created else 200, {"ok": True})
+
+    def do_PUT(self) -> None:
+        self.send_json(405, {"error": "Method not allowed."})
+
+    do_DELETE = do_PATCH = do_PUT
+
+
+def make_server(
+    host: str, port: int, dist: Path, db: Path, trust_proxy: bool = False
+) -> http.server.ThreadingHTTPServer:
+    dist = dist.resolve()
+    if not (dist / "index.html").exists():
+        raise SystemExit(f"{dist} has no index.html; run 'python site/build.py' first")
+    handler = type(
+        "SiteHandler",
+        (Handler,),
+        {
+            "dist": dist,
+            "header_rules": parse_headers_file(dist / "_headers"),
+            "store": Store(db),
+            "limiter": RateLimiter(),
+            "trust_proxy": trust_proxy,
+        },
+    )
+    server = http.server.ThreadingHTTPServer((host, port), handler)
+    server.daemon_threads = True
+    return server
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Serve the memscan site and early-access API.")
+    ap.add_argument("command", nargs="?", choices=("serve", "export"), default="serve")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
+    ap.add_argument("--dist", default=str(SITE / "dist"))
+    ap.add_argument("--db", default=os.environ.get("MEMSCAN_SITE_DB", str(SITE / "waitlist.sqlite3")))
+    ap.add_argument("--trust-proxy", action="store_true", help="use X-Forwarded-For for rate limiting")
+    args = ap.parse_args(argv)
+
+    if args.command == "export":
+        writer = csv.writer(sys.stdout)
+        writer.writerow(["email", "company", "team_size", "tools", "created_at", "updated_at"])
+        store = Store(Path(args.db))
+        try:
+            writer.writerows(store.rows())
+        finally:
+            store.close()
+        return 0
+
+    server = make_server(args.host, args.port, Path(args.dist), Path(args.db), args.trust_proxy)
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
+    print(f"serving {args.dist} at http://{args.host}:{server.server_address[1]}", flush=True)
+    with contextlib.suppress(KeyboardInterrupt):
+        server.serve_forever()
+    server.server_close()
+    server.RequestHandlerClass.store.close()  # type: ignore[attr-defined]
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

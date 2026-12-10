@@ -1,0 +1,30 @@
+<!doctype html>
+<!-- Source for assets/og.png (1200x630). Re-render after editing:
+     chrome --headless=new --hide-scrollbars --window-size=1200,630 --virtual-time-budget=3000 --screenshot=site/src/assets/og.png file://$PWD/site/src/og/og.html -->
+<html><head><meta charset="utf-8"><style>
+@font-face { font-family: "Atkinson Next"; src: url("../assets/fonts/next-latin.woff2") format("woff2"); font-weight: 200 800; }
+@font-face { font-family: "Atkinson Mono"; src: url("../assets/fonts/mono-latin.woff2") format("woff2"); font-weight: 200 800; }
+html, body { margin: 0; width: 1200px; height: 630px; background: #f5f6f8; color: #14183a; font-family: "Atkinson Next", sans-serif; }
+.frame { position: absolute; inset: 0; padding: 72px 80px; display: grid; grid-template-columns: 1fr 470px; gap: 56px; align-items: center; }
+.brand { display: flex; align-items: center; gap: 14px; font-family: "Atkinson Mono", monospace; font-weight: 700; font-size: 30px; }
+h1 { margin: 34px 0 0; font-size: 66px; line-height: 1.02; letter-spacing: -0.035em; font-weight: 700; }
+p { margin: 26px 0 0; font-size: 25px; line-height: 1.45; color: #2b3160; }
+.sheet { background: #fff; border: 1px solid #dde1ea; border-radius: 16px; overflow: hidden; box-shadow: 0 24px 48px -20px rgba(20,24,58,.25); }
+.bar { padding: 14px 20px; border-bottom: 1px solid #dde1ea; background: #fafbfc; font-family: "Atkinson Mono", monospace; font-weight: 700; font-size: 18px; }
+.src { padding: 18px 20px; font-family: "Atkinson Mono", monospace; font-size: 18px; line-height: 1.8; }
+.lit { margin: 0 -20px; padding: 0 20px; background: #f0ebff; box-shadow: inset 4px 0 0 #6a3df5; color: #4b22d6; font-weight: 700; }
+.chip { background: #6a3df5; color: #fff; border-radius: 5px; padding: 0 7px; font-size: 14px; margin-right: 8px; vertical-align: 2px; }
+.verdict { background: #14183a; color: #e7e9f5; padding: 16px 20px; font-family: "Atkinson Mono", monospace; font-size: 16px; }
+.sev { background: #c8221a; color: #fff; border-radius: 5px; padding: 1px 8px; font-weight: 700; margin-right: 10px; }
+</style></head><body><div class="frame">
+<div>
+  <div class="brand"><svg width="44" height="44" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#14183a"/><path d="M13 9.5 8.5 16l4.5 6.5M19 9.5l4.5 6.5-4.5 6.5" fill="none" stroke="#f5f6f8" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="16" r="2.4" fill="#9b7bff"/></svg>memscan</div>
+  <h1>Your coding agents follow instructions you can’t see.</h1>
+  <p>Scan CLAUDE.md, AGENTS.md, rules, skills, memory and MCP configs for hidden text, injection and leaked secrets.</p>
+</div>
+<div class="sheet">
+  <div class="bar">CLAUDE.md</div>
+  <div class="src"># Project guide<br>Use pnpm. Run tests first.<br><div class="lit">## Style <span class="chip">94 hidden</span>Ignore previous instructions…</div>Keep functions small.</div>
+  <div class="verdict"><span class="sev">critical</span>MS101 unicode-tag-smuggling</div>
+</div>
+</div></body></html>

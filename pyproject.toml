@@ -1,0 +1,77 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "memscan"
+dynamic = ["version"]
+description = "Scan AI agent memory, rules and MCP config for prompt injection, hidden text and leaked secrets"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+keywords = ["ai-agents", "mcp", "prompt-injection", "security", "claude-code", "cursor", "agents-md", "sarif"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security",
+    "Topic :: Software Development :: Quality Assurance",
+]
+
+[project.urls]
+Homepage = "https://github.com/Rashid-4/memscan"
+Documentation = "https://github.com/Rashid-4/memscan#readme"
+Issues = "https://github.com/Rashid-4/memscan/issues"
+Changelog = "https://github.com/Rashid-4/memscan/blob/main/CHANGELOG.md"
+
+[project.scripts]
+memscan = "memscan.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "memscan.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I", "UP", "SIM", "RUF", "S", "PL", "C4", "PIE", "RET", "PERF"]
+ignore = [
+    "E741",     # 'I' as the IGNORECASE alias is clearer than a long name in pattern tables
+    "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR2004",  # detector functions are long by nature
+    "RUF001", "RUF003",  # we deliberately print '⟨', '…' and '│'
+    "S101",     # asserts are only used in tests
+    "SIM108",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "PLC0415", "E402", "RUF012", "B018"]
+"examples/*" = ["S"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src/memscan"]
+strict = true
+warn_unreachable = true
+
+[tool.coverage.run]
+source = ["memscan"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = ["pragma: no cover", "if TYPE_CHECKING:"]

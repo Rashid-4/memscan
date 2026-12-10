@@ -1,0 +1,7 @@
+- id: memscan
+  name: memscan (agent memory, rules and MCP config)
+  description: Scan agent instructions, memory and MCP config for prompt injection, hidden text and leaked secrets
+  entry: memscan scan
+  language: python
+  pass_filenames: false
+  always_run: true

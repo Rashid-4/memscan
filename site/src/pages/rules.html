@@ -1,0 +1,20 @@
+<div class="wrap doc">
+  <nav class="doc-nav" aria-label="Documentation">
+    <p>Docs</p>
+    <a href="/docs/#quick-start">Quick start</a>
+    <a href="/docs/#config">Configuration</a>
+    <a href="/docs/#ignore">Ignoring findings</a>
+    <a href="/docs/#baseline">Baseline</a>
+    <a href="/docs/#github-action">GitHub Action</a>
+    <p>Rules</p>
+    <a href="#top" aria-current="true">All {{rule_count}} rules</a>
+  </nav>
+  <article class="prose" id="top">
+    <h1>Rules</h1>
+    <p class="lead">Each rule has a stable ID you can use with <code>--disable</code>, <code>[severity]</code> and <code>[[ignore]]</code>. The severity shown is the default; some findings are raised when the context makes them worse.</p>
+    <div class="rule-filter" role="group" aria-label="Filter by category" data-rule-filter>{{rule_filter}}</div>
+    <div data-rules>
+{{rules}}
+    </div>
+  </article>
+</div>

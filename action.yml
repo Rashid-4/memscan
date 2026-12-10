@@ -1,0 +1,80 @@
+name: memscan
+description: Scan AI agent memory, rules and MCP config for prompt injection, hidden text and leaked secrets
+branding:
+  icon: shield
+  color: red
+
+inputs:
+  paths:
+    description: Space-separated files or directories to scan
+    default: "."
+  fail-on:
+    description: Fail if any finding is at or above this level (critical, high, medium, low, never). Empty uses the config file or 'high'
+    default: ""
+  baseline:
+    description: Baseline file to compare against. Empty means the config file's baseline, or .memscan-baseline.json if it exists
+    default: ""
+  config:
+    description: Config file path. Empty means .memscan.toml or [tool.memscan] in pyproject.toml; 'none' ignores config files
+    default: ""
+  upload-sarif:
+    description: Upload results to GitHub code scanning (needs `security-events write`; skipped for pull requests from forks)
+    default: "true"
+  sarif-file:
+    description: Where to write the SARIF report
+    default: memscan.sarif
+
+outputs:
+  exit-code:
+    description: 0 = clean, 1 = findings at or above fail-on, 2 = error
+    value: ${{ steps.scan.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Run memscan
+      id: scan
+      shell: bash
+      env:
+        MEMSCAN_SRC: ${{ github.action_path }}/src
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_SARIF: ${{ inputs.sarif-file }}
+      run: |
+        PY="$(command -v python3 || command -v python || true)"
+        if [ -z "$PY" ] || ! "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+          echo "::error::memscan needs Python 3.11 or newer on the runner; add actions/setup-python before this step"
+          exit 2
+        fi
+        args=(scan --format github --sarif "$INPUT_SARIF")
+        if [ -n "$INPUT_FAIL_ON" ]; then args+=(--fail-on "$INPUT_FAIL_ON"); fi
+        if [ -n "$INPUT_BASELINE" ]; then args+=(--baseline "$INPUT_BASELINE"); fi
+        if [ "$INPUT_CONFIG" = "none" ]; then args+=(--no-config); elif [ -n "$INPUT_CONFIG" ]; then args+=(--config "$INPUT_CONFIG"); fi
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then args+=(--markdown "$GITHUB_STEP_SUMMARY"); fi
+        read -r -a paths <<< "$INPUT_PATHS"
+        # -P: never import modules from the checked-out (possibly hostile) working directory.
+        set +e
+        PYTHONPATH="$MEMSCAN_SRC" "$PY" -P -m memscan "${args[@]}" -- "${paths[@]}"
+        code=$?
+        set -e
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ "$code" -ge 2 ]; then exit "$code"; fi
+
+    - name: Upload SARIF to code scanning
+      if: >-
+        always() && inputs.upload-sarif == 'true' &&
+        (steps.scan.outputs.exit-code == '0' || steps.scan.outputs.exit-code == '1') &&
+        (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+        category: memscan
+
+    - name: Fail on findings
+      if: steps.scan.outputs.exit-code == '1'
+      shell: bash
+      run: |
+        echo "::error::memscan found issues in agent memory, rules or MCP config. See the annotations and the scan log."
+        exit 1

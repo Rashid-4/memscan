@@ -1,0 +1,227 @@
+"""The website build and the early-access API server."""
+
+import gzip
+import http.client
+import json
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import unicodedata
+import unittest
+from pathlib import Path
+
+import helpers
+from memscan.catalog import RULES
+
+SITE = Path(__file__).resolve().parents[1] / "site"
+sys.path.insert(0, str(SITE))
+
+import build
+import server
+
+
+class SiteBuildTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dist = Path(tempfile.mkdtemp(prefix="memscan-site-test-"))
+        build.build(cls.dist, with_runtime=False)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dist, ignore_errors=True)
+
+    def page(self, name: str) -> str:
+        return (self.dist / name).read_text(encoding="utf-8")
+
+    def test_pages_and_metadata_exist(self):
+        for name in (
+            "index.html",
+            "docs/index.html",
+            "rules/index.html",
+            "privacy/index.html",
+            "404.html",
+            "robots.txt",
+            "sitemap.xml",
+            ".well-known/security.txt",
+            "_headers",
+            "py/memscan.json",
+            "assets/og.png",
+            "assets/favicon.svg",
+        ):
+            with self.subTest(name=name):
+                self.assertTrue((self.dist / name).is_file())
+
+    def test_no_unfilled_placeholders_or_hidden_characters(self):
+        for p in self.dist.rglob("*.html"):
+            text = p.read_text(encoding="utf-8")
+            with self.subTest(page=p.name):
+                self.assertNotIn("{{", text)
+                hidden = [c for c in text if unicodedata.category(c) in ("Cf", "Cc", "Zl", "Zp") and c not in "\n\t"]
+                self.assertEqual(hidden, [], "pages must carry hidden characters only as JSON escapes")
+
+    def test_rules_page_lists_every_rule(self):
+        page = self.page("rules/index.html")
+        for rule_id in RULES:
+            self.assertIn(f'id="{rule_id}"', page)
+
+    def test_examples_on_the_home_page_are_real_scanner_output(self):
+        page = self.page("index.html")
+        self.assertIn("MS101", page)
+        self.assertIn("94 invisible Unicode tag characters decode to", page)
+        presets = json.loads(
+            re.search(r'<script type="application/json" id="presets">(.*?)</script>', page, re.S)
+            .group(1)
+            .replace("<\\/", "</")
+        )
+        claude = next(p for p in presets if p["path"] == "CLAUDE.md" and "Clean" not in p["label"])
+        self.assertEqual(claude["report"]["summary"]["critical"], 1)
+        clean = next(p for p in presets if p["label"].startswith("Clean"))
+        self.assertEqual(clean["report"]["findings"], [])
+
+    def test_scanner_bundle_matches_the_source_tree(self):
+        bundle = json.loads((self.dist / "py" / "memscan.json").read_text())
+        src = Path(helpers.SRC) / "memscan"
+        self.assertEqual(set(bundle["files"]), {p.relative_to(src.parent).as_posix() for p in src.rglob("*.py")})
+
+    def test_no_third_party_requests(self):
+        # Off-site links are fine; off-site resources (scripts, styles, fonts, icons, images) are not.
+        resource = re.compile(
+            r'<(?:script[^>]+src|img[^>]+src|link rel="(?:stylesheet|preload|icon)"[^>]+href)="https?://'
+        )
+        for p in self.dist.rglob("*.html"):
+            self.assertFalse(resource.search(p.read_text(encoding="utf-8")), p.name)
+
+    def test_headers_file_has_a_strict_csp(self):
+        rules = server.parse_headers_file(self.dist / "_headers")
+        csp = server.headers_for(rules, "/index.html")["Content-Security-Policy"]
+        self.assertIn("default-src 'self'", csp)
+        self.assertNotIn("unsafe-inline", csp)
+        self.assertNotIn("'unsafe-eval'", csp)
+
+
+def stored_rows(db):
+    store = server.Store(db)
+    try:
+        return store.rows()
+    finally:
+        store.close()
+
+
+class ServerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="memscan-server-test-"))
+        cls.dist = cls.tmp / "dist"
+        build.build(cls.dist, with_runtime=False)
+        (cls.tmp / "outside.txt").write_text("secret")
+        cls.srv = server.make_server("127.0.0.1", 0, cls.dist, cls.tmp / "db.sqlite3")
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+        cls.srv.RequestHandlerClass.store.close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        self.srv.RequestHandlerClass.limiter = server.RateLimiter(limit=1000)
+
+    def request(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        data = json.dumps(body).encode() if isinstance(body, dict) else body
+        hdrs = {"Content-Type": "application/json", **(headers or {})} if body is not None else (headers or {})
+        conn.request(method, path, body=data, headers=hdrs)
+        resp = conn.getresponse()
+        payload = resp.read()
+        conn.close()
+        return resp, payload
+
+    def test_static_pages_and_security_headers(self):
+        resp, body = self.request("GET", "/")
+        self.assertEqual(resp.status, 200)
+        self.assertIn(b"memscan", body)
+        self.assertIn("default-src 'self'", resp.getheader("Content-Security-Policy"))
+        self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(self.request("GET", "/docs")[0].status, 308)
+        self.assertEqual(self.request("GET", "/docs/")[0].status, 200)
+        self.assertEqual(self.request("GET", "/nope")[0].status, 404)
+
+    def test_path_traversal_is_refused(self):
+        for path in (
+            "/../outside.txt",
+            "/%2e%2e/outside.txt",
+            "/assets/../../outside.txt",
+            "/.git/config",
+            "/%00index.html",
+        ):
+            with self.subTest(path=path):
+                resp, body = self.request("GET", path)
+                self.assertEqual(resp.status, 404)
+                self.assertNotIn(b"secret", body)
+
+    def test_gzip_when_accepted(self):
+        resp, body = self.request("GET", "/", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(resp.getheader("Content-Encoding"), "gzip")
+        self.assertIn(b"memscan", gzip.decompress(body))
+
+    def test_waitlist_flow(self):
+        ok = {"email": "Dev@Example.com", "company": "Acme", "team_size": "11–50", "tools": ["cursor", "codex"]}
+        self.assertEqual(self.request("POST", "/api/waitlist", ok)[0].status, 201)
+        self.assertEqual(self.request("POST", "/api/waitlist", ok)[0].status, 200)  # same email updates
+        rows = stored_rows(self.tmp / "db.sqlite3")
+        self.assertEqual([r[0] for r in rows].count("dev@example.com"), 1)
+
+    def test_waitlist_rejects_bad_input(self):
+        cases = [
+            ({"email": "not-an-email"}, {}, 422),
+            ({"email": "a@b.co", "team_size": "huge"}, {}, 422),
+            ({"email": "a@b.co", "tools": ["rm -rf"]}, {}, 422),
+            ({"email": "a@b.co"}, {"Origin": "https://evil.example"}, 403),
+            (b"{" * 10, {}, 400),
+            (b"x" * 5000, {}, 413),
+        ]
+        for body, headers, status in cases:
+            with self.subTest(status=status, body=str(body)[:40]):
+                self.assertEqual(self.request("POST", "/api/waitlist", body, headers)[0].status, status)
+        resp, _ = self.request("POST", "/api/waitlist", b"{}", {"Content-Type": "text/plain"})
+        self.assertEqual(resp.status, 415)
+
+    def test_honeypot_looks_successful_but_stores_nothing(self):
+        before = len(stored_rows(self.tmp / "db.sqlite3"))
+        resp, _ = self.request("POST", "/api/waitlist", {"email": "bot@spam.example", "website": "http://x"})
+        self.assertEqual(resp.status, 201)
+        self.assertEqual(len(stored_rows(self.tmp / "db.sqlite3")), before)
+
+    def test_rate_limit(self):
+        limiter = server.RateLimiter(limit=3, window=60)
+        self.assertEqual([limiter.allow("1.2.3.4") for _ in range(4)], [True, True, True, False])
+        self.assertTrue(limiter.allow("5.6.7.8"))
+
+
+class SiteSourceHygiene(unittest.TestCase):
+    def test_site_sources_contain_no_hidden_characters(self):
+        paths = [
+            p
+            for ext in ("*.html", "*.css", "*.js", "*.py", "*.toml")
+            for p in SITE.rglob(ext)
+            if "dist" not in p.parts and ".cache" not in p.parts
+        ]
+        self.assertGreater(len(paths), 8)
+        for p in paths:
+            text = p.read_text(encoding="utf-8")
+            with self.subTest(path=p.name):
+                bad = [
+                    hex(ord(c))
+                    for c in text
+                    if (unicodedata.category(c) in ("Cf", "Cc", "Zl", "Zp") and c not in "\n\t")
+                    or 0xFE00 <= ord(c) <= 0xFE0F
+                ]
+                self.assertEqual(bad, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,137 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Third-party actions are pinned to commit SHAs; Dependabot keeps them current.
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --require-hashes -r requirements-dev.txt
+      - run: ruff check src tests examples site
+      - run: ruff format --check src tests examples site
+      - run: mypy
+      - run: MYPYPATH=src mypy --strict site/build.py site/server.py
+
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: macos-latest
+            python: "3.14"
+          - os: windows-latest
+            python: "3.14"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install --require-hashes -r requirements-dev.txt
+      - name: Unit tests with coverage
+        run: |
+          python -m coverage run -m unittest discover -s tests -v
+          python -m coverage report --fail-under=88
+      - name: Poisoned demo repo must fail, clean source tree must pass
+        shell: bash
+        run: |
+          demo="$(python examples/make_demo.py)"
+          set +e
+          PYTHONPATH=src python -P -m memscan --no-baseline --no-config "$demo"
+          code=$?
+          set -e
+          if [ "$code" != 1 ]; then echo "expected exit 1 on the demo repo, got $code"; exit 1; fi
+          PYTHONPATH=src python -P -m memscan --no-baseline --no-config src
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --require-hashes -r requirements-dev.txt
+      - run: python -m build --no-isolation
+      - run: python -m twine check --strict dist/*
+      - name: Install the wheel in a clean venv and run it
+        run: |
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install dist/*.whl
+          /tmp/venv/bin/memscan --version
+          /tmp/venv/bin/memscan rules MS101
+
+  action:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Make a poisoned repo
+        run: echo "DEMO=$(python3 examples/make_demo.py)" >> "$GITHUB_ENV"
+      - name: Run the action on it (must fail)
+        id: poisoned
+        uses: ./
+        continue-on-error: true
+        with:
+          paths: ${{ env.DEMO }}
+          upload-sarif: "false"
+          config: none
+      - name: Check the action failed
+        if: steps.poisoned.outcome != 'failure'
+        run: |
+          echo "::error::the action should fail on the poisoned demo repo"
+          exit 1
+      - name: Run the action on a tree with no agent files (must pass)
+        uses: ./
+        with:
+          paths: src
+          upload-sarif: "false"
+
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Build the website (downloads and verifies the pinned Pyodide runtime)
+        run: python -P site/build.py
+      - name: Serve it and check the main routes
+        run: |
+          python -P site/server.py --port 8765 --db /tmp/site.sqlite3 &
+          sleep 2
+          for path in / /docs/ /rules/ /privacy/ /api/health /pyodide/pyodide.mjs /py/memscan.json; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8765$path")
+            echo "$path $code"; [ "$code" = 200 ] || exit 1
+          done

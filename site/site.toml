@@ -1,0 +1,21 @@
+# Site settings used by site/build.py. Change these before deploying.
+
+# Public origin of the site, used for canonical URLs, the sitemap and social cards.
+base_url = "https://memscan.dev"
+
+# Where the source code lives. Shown in the header, footer and docs.
+repo_url = "https://github.com/Rashid-4/memscan"
+
+# Where the early-access form posts. "/api/waitlist" is served by site/server.py.
+# For static hosting, point this at any endpoint that accepts the same JSON body.
+waitlist_endpoint = "/api/waitlist"
+
+# Contact address for security reports and the privacy page.
+contact_email = "security@memscan.dev"
+
+# Planned Team price shown on the pricing section (a price test, not a live plan).
+team_price = "$99"
+
+[pyodide]
+version = "314.0.8"
+sha512 = "74Wq1kXOC+CCEzAfxuRAO701nAcCMLjf8NrwvWpu8S41dVMXwXmLQ05dYB+F4e46AdnGo0oq7YHSVUpHsoarLQ=="

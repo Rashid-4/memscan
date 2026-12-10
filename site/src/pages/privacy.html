@@ -1,0 +1,30 @@
+<div class="wrap doc">
+  <nav class="doc-nav" aria-label="Privacy">
+    <p>Privacy</p>
+    <a href="#scanner">The scanner</a>
+    <a href="#site">This website</a>
+    <a href="#early-access">Early access</a>
+    <a href="#contact">Contact</a>
+  </nav>
+  <article class="prose">
+    <h1>Privacy</h1>
+    <p class="lead">memscan is built to inspect sensitive files, so it collects as little as possible.</p>
+
+    <h2 id="scanner">The scanner</h2>
+    <p>The memscan command, the GitHub Action and the pre-commit hook run on your machine or your CI runner. They make no network requests, have no telemetry and send nothing to us.</p>
+
+    <h2 id="site">This website</h2>
+    <ul>
+      <li>No analytics, advertising or third-party scripts, and no cookies.</li>
+      <li>Fonts, the Python runtime and the scanner are served from this site, so your browser doesn’t contact anyone else.</li>
+      <li>The playground scans files inside your browser. What you paste or type is never uploaded.</li>
+      <li>Our web server keeps standard access logs (IP address, time, page requested) for up to 30 days to keep the site running and secure.</li>
+    </ul>
+
+    <h2 id="early-access">Early access</h2>
+    <p>If you request early access to memscan Team, we store what you submit (email, company, team size and the agents you use) along with the time of the request. Your IP address isn’t stored. To limit abuse, a salted hash of it is held in memory for about ten minutes and never written to disk. We use your details only to contact you about memscan Team. We don’t sell or share them. Email us to have them deleted.</p>
+
+    <h2 id="contact">Contact</h2>
+    <p>Questions or deletion requests: <a href="mailto:{{contact_email}}">{{contact_email}}</a>.</p>
+  </article>
+</div>
