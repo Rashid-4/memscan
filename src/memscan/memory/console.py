@@ -32,6 +32,7 @@ from .entry import inline, normalize_body, parse_date
 from .store import Store, StoreError
 
 MAX_BODY_BYTES = 256 * 1024
+MAX_DISCARD_BYTES = 1024 * 1024  # how much of a refused request's body is read and dropped before closing
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
@@ -157,11 +158,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _json(self, status: int, payload: dict[str, Any]) -> None:
         self._send(status, json.dumps(payload, ensure_ascii=True).encode(), "application/json; charset=utf-8")
 
+    def parse_request(self) -> bool:
+        self._body_taken = False  # a handler serves several requests on one connection
+        return super().parse_request()
+
     def _fail(self, status: int, message: str) -> None:
-        # A refused request may still have a body on the wire. Closing the connection discards it, so it
-        # cannot be parsed as a second request with headers of the sender's choosing.
+        # A refused request may still have a body on the wire. It is read and dropped, then the connection
+        # is closed, so the body can never be parsed as a second request with headers of the sender's
+        # choosing. Dropping it first (rather than closing on unread data) also means the client receives
+        # this answer instead of a connection reset.
         self.close_connection = True
+        self._discard_body()
         self._json(status, {"ok": False, "error": message})
+
+    def _discard_body(self) -> None:
+        if self._body_taken:
+            return
+        self._body_taken = True
+        try:
+            remaining = min(int(self.headers.get("Content-Length") or 0), MAX_DISCARD_BYTES)
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 64 * 1024))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except (ValueError, OSError):
+            pass  # a bad length or a stalled client: the connection is closed either way
 
     def _guarded(self, work: Any) -> None:
         try:
@@ -227,6 +249,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not 0 <= length <= MAX_BODY_BYTES:
             self._fail(413, "request too large")
             return
+        self._body_taken = True
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
         except (ValueError, RecursionError):

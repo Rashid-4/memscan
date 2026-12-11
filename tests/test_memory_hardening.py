@@ -742,6 +742,19 @@ class ConsoleHardeningTests(unittest.TestCase):
             self.assertEqual(leftover, b"", "the body was not answered as a request")
             self.assertEqual(Store(root).approved, [])
 
+    def test_a_refused_request_with_a_large_body_still_gets_its_answer(self):
+        """Closing on unread data resets the connection, and the client then sees a network error instead of
+        the reason. (This failed on macOS in CI.)"""
+        with TempRepo({}) as root, as_user(ADA):
+            c, _store = self.start(root)
+            big = b"x" * (console.MAX_DISCARD_BYTES - 1024)  # far more than a socket buffer holds
+            for _ in range(20):
+                self.assertEqual(c.request("POST", "/api/sync", big)[0], 413)
+                status, _, raw = c.request("POST", "/api/sync", big, headers={"Origin": "https://evil.example"})
+                self.assertEqual((status, json.loads(raw)["ok"]), (403, False))
+                self.assertEqual(c.request("POST", "/api/sync", big, token=False)[0], 401)
+            self.assertEqual(c.request("GET", "/api/state")[0], 200)
+
     def test_l1_an_unexpected_error_is_an_answer_not_a_dropped_connection(self):
         with TempRepo({}) as root, as_user(ADA):
             c, store = self.start(root)
