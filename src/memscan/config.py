@@ -46,7 +46,11 @@ from .memory.entry import AGENT_IDS
 from .models import Finding, Severity
 
 CONFIG_NAME = ".memscan.toml"
-_KEYS = {"fail-on", "min-severity", "include", "exclude", "disable", "baseline", "severity", "ignore", "memory"}
+_KEYS = {"fail-on", "min-severity", "include", "exclude", "disable", "baseline", "severity", "ignore", "memory", "team"}
+_TEAM_KEYS = {"url", "repo", "branch"}
+_TEAM_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z")
+_TEAM_URL = re.compile(r"(?:https://[A-Za-z0-9.-]+(?::\d{1,5})?|http://(?:127\.0\.0\.1|localhost)(?::\d{1,5})?)/?\Z")
+_TEAM_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,99}){0,3}\Z")
 _IGNORE_KEYS = {"rules", "paths", "reason"}
 _MEMORY_KEYS = {"agents", "budget", "expire-after", "second-reviewer", "block-on", "source"}
 _SOURCE_KEYS = {"name", "path", "git", "ref"}
@@ -93,6 +97,15 @@ class MemoryConfig:
 
 
 @dataclass
+class TeamConfig:
+    """Where this repository's memscan Team server is, and what the repository is called there."""
+
+    url: str = ""
+    repo: str = ""
+    branch: str = "main"  # the branch whose memory the server is told about, and that decisions are applied to
+
+
+@dataclass
 class Config:
     source: str | None = None
     fail_on: Severity | None = Severity.HIGH
@@ -104,6 +117,7 @@ class Config:
     ignores: list[Ignore] = field(default_factory=list)
     baseline: str | None = None
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    team: TeamConfig = field(default_factory=TeamConfig)
 
 
 def parse_level(value: Any, where: str) -> Severity | None:
@@ -195,6 +209,26 @@ def _memory(data: Any, source: str) -> MemoryConfig:
     return mem
 
 
+def parse_team(data: Any, source: str) -> TeamConfig:
+    """Validate a [team] table. The server address is one a token will be sent to, so it is checked strictly."""
+    where = f"{source}: [team]"
+    if not isinstance(data, dict):
+        raise ConfigError(f"{where} must be a table")
+    unknown = sorted(set(data) - _TEAM_KEYS)
+    if unknown:
+        raise ConfigError(f"{where}: unknown key(s) {', '.join(unknown)}; allowed: {', '.join(sorted(_TEAM_KEYS))}")
+    url, repo = data.get("url", ""), data.get("repo", "")
+    # The server address comes from a file a pull request can change, and tokens are sent to it.
+    if not isinstance(url, str) or not _TEAM_URL.match(url):
+        raise ConfigError(f"{where} url: expected an https:// address with no path (http is accepted for localhost)")
+    if not isinstance(repo, str) or not _TEAM_REPO.match(repo):
+        raise ConfigError(f"{where} repo: expected this repository's name on the server, such as 'acme/web'")
+    branch = data.get("branch", "main")
+    if not isinstance(branch, str) or not _TEAM_BRANCH.match(branch) or ".." in branch:
+        raise ConfigError(f"{where} branch: expected the name of the default branch, such as 'main'")
+    return TeamConfig(url.rstrip("/"), repo, branch)
+
+
 def from_dict(data: dict[str, Any], source: str) -> Config:
     unknown = sorted(set(data) - _KEYS)
     if unknown:
@@ -243,6 +277,8 @@ def from_dict(data: dict[str, Any], source: str) -> Config:
         cfg.ignores.append(Ignore(rules, tuple(paths), reason))
     if "memory" in data:
         cfg.memory = _memory(data["memory"], source)
+    if "team" in data:
+        cfg.team = parse_team(data["team"], source)
     return cfg
 
 

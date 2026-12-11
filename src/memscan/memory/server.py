@@ -16,12 +16,13 @@ import re
 import secrets
 import sys
 from collections import Counter
+from collections.abc import Callable
 from typing import IO, Any
 
 from .. import __version__
 from ..textutil import visible
 from .entry import TYPES, Entry
-from .store import Store
+from .store import Outcome, Store, StoreError
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL = "2025-06-18"
@@ -161,8 +162,11 @@ def _format(entries: list[Entry]) -> str:
 
 
 class Server:
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, forward: Callable[[Outcome], dict[str, Any]] | None = None):
+        """`forward` sends a proposal that passed this repository's checks to a memscan Team server and
+        returns the server's verdict; without it, proposals go to this repository's own inbox."""
         self.store = store
+        self.forward = forward
         self.session = secrets.token_hex(4)
         self.client = ""
         self.agent: str | None = None  # unknown clients get only memory that is not restricted to an agent
@@ -213,14 +217,44 @@ class Server:
             raise ValueError(f"'paths' takes at most {MAX_PATHS} globs")
         if self.proposals >= MAX_PROPOSALS:
             return f"This session has already made {MAX_PROPOSALS} proposals. Ask the user to review them.", True
-        outcome = self.store.propose(
-            text,
-            type=kind,
-            paths=tuple(paths),
-            evidence=evidence,
-            source=self.client or "mcp",
-            session=self.session,
-        )
+        fields: dict[str, Any] = {
+            "type": kind,
+            "paths": tuple(paths),
+            "evidence": evidence,
+            "source": self.client or "mcp",
+            "session": self.session,
+        }
+        outcome = self.store.propose(text, dry_run=self.forward is not None, **fields)
+        if self.forward is not None and outcome.status == "added" and outcome.entry is not None:
+            # The text passed this repository's scan, so it may leave the machine. Whatever the Team server
+            # answers, only fixed sentences go back to the agent: a server's words are not to be trusted
+            # with an agent's attention any more than a memory's are.
+            try:
+                sent = self.forward(outcome)
+            except StoreError:
+                # Keep the proposal rather than lose it: it waits in the repository's inbox instead.
+                self.store.load()
+                outcome = self.store.propose(text, **fields)
+                if outcome.status == "added" and outcome.entry is not None:
+                    self.proposals += 1
+                    return (
+                        f"Saved as {outcome.entry.id} in this repository's inbox, because the Team server could "
+                        "not be reached. It is not active until a person approves it."
+                    ), False
+            else:
+                self.store.load()  # nothing was written here; forget the trial entry
+                result = sent.get("outcome")
+                if result == "added":
+                    self.proposals += 1
+                    return (
+                        "Sent to the team's reviewers. It is not active yet: it takes effect only after a "
+                        "reviewer approves it and the change is merged."
+                    ), False
+                if result in ("known", "duplicate"):
+                    return "Nothing to do: the team already has this memory, or has already decided on it.", False
+                if result == "blocked":
+                    return "Not sent: the text failed the security scan.", True
+                return "Not sent: the Team server did not accept the proposal.", True
         if outcome.status == "added" and outcome.entry is not None:
             self.proposals += 1
             return (

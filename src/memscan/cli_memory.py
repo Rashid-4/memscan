@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -164,7 +165,12 @@ def add_parsers(sub: Any) -> None:
     p.add_argument("--format", choices=("text", "json", "markdown"), default="text")
     p.add_argument("--markdown", metavar="FILE", help="also append the Markdown summary to FILE")
 
-    cmd("serve", cmd_serve, "run an MCP server so agents can search memory and propose new memory")
+    p = cmd("serve", cmd_serve, "run an MCP server so agents can search memory and propose new memory")
+    p.add_argument(
+        "--team",
+        action="store_true",
+        help="send proposals to this repository's memscan Team server instead of its own inbox",
+    )
 
     p = cmd("console", cmd_console, "open the review console in your browser")
     p.add_argument("--port", type=int, default=0, help="port to listen on (default: a free one)")
@@ -334,11 +340,11 @@ def cmd_add(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def cmd_capture(args: argparse.Namespace) -> int:
-    store = open_store(args)
+def gather(store: Store, sources: list[str]) -> list[capture.Candidate]:
+    """What agents saved on this machine for this repository, or the items in an exported file."""
     home = Path.home()
     found: list[capture.Candidate] = []
-    for src in args.source or ["claude", "gemini"]:
+    for src in sources:
         if src == "claude":
             found += capture.from_claude(store.root, home)
         elif src == "gemini":
@@ -347,6 +353,12 @@ def cmd_capture(args: argparse.Namespace) -> int:
             found += capture.from_codex(home)
         else:
             found += capture.from_path(Path(src))
+    return found
+
+
+def cmd_capture(args: argparse.Namespace) -> int:
+    store = open_store(args)
+    found = gather(store, args.source or ["claude", "gemini"])
     if not found and not args.source:
         say("Neither Claude Code nor Gemini CLI has saved memory for this repository on this machine.")
         say("Agents can also propose memory as they work: add 'memscan serve' to them as an MCP server.")
@@ -747,8 +759,20 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
 def cmd_serve(args: argparse.Namespace) -> int:
     store = open_store(args)
-    print(f"memscan: serving memory for {store.root.name} over MCP (stdio)", file=sys.stderr)
-    Server(store).serve()
+    forward: Callable[[Outcome], dict[str, Any]] | None = None
+    if args.team:
+        from .memory import teamclient  # noqa: PLC0415  (the network client is only needed here)
+
+        client = teamclient.Client.from_config(config.load(None, cwd=store.root).team)
+
+        def send(outcome: Outcome) -> dict[str, Any]:
+            item = teamclient.proposal(outcome)
+            return teamclient.send_proposals(client, [item])[0] if item else {"outcome": "blocked"}
+
+        forward = send
+    where = "; proposals go to the Team server" if args.team else ""
+    print(f"memscan: serving memory for {store.root.name} over MCP (stdio){where}", file=sys.stderr)
+    Server(store, forward).serve()
     return EXIT_OK
 
 

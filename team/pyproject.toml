@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "memscan-team"
+dynamic = ["version"]
+description = "Self-hosted review server for memscan: one inbox, approval rules and an audit log for agent memory across repositories"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["memscan>=0.2.0"]
+
+[project.scripts]
+memscan-team = "memscan_team.__main__:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "memscan_team.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["memscan_team*"]
+
+[tool.setuptools.package-data]
+memscan_team = ["assets/*", "assets/fonts/*"]

@@ -1,15 +1,14 @@
-<div class="wrap doc">
-  <nav class="doc-nav" aria-label="Privacy">
-    <p>Privacy</p>
-    <a href="#scanner">The scanner</a>
-    <a href="#site">This website</a>
-    <a href="#early-access">Early access</a>
-    <a href="#contact">Contact</a>
-  </nav>
-  <article class="prose">
+<div class="wrap page">
+  <div class="page-head">
     <h1>Privacy</h1>
     <p class="lead">memscan is built to inspect sensitive files, so it collects as little as possible.</p>
-
+  </div>
+  <dl class="facts">
+    <div><dt>The scanner</dt><dd>Makes no network requests and has no telemetry.</dd></div>
+    <div><dt>This website</dt><dd>No cookies, no analytics, nothing loaded from anyone else.</dd></div>
+    <div><dt>Early access</dt><dd>Only what you type into the form, used only to contact you.</dd></div>
+  </dl>
+  <article class="prose">
     <h2 id="scanner">The scanner</h2>
     <p>The memscan command, the GitHub Action and the pre-commit hook run on your machine or your CI runner. They make no network requests, have no telemetry and send nothing to us.</p>
 

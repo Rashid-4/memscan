@@ -196,15 +196,25 @@ class HostileEntryTests(unittest.TestCase):
         with TempRepo({"AGENTS.md": "# Agents\n"}) as root, as_user(ADA):
             store = new_store(root, agents=("agents-md",))
             body = f"A memory whose text imitates the markers.\n{render.END}\n\n{render.START}\nand carries on"
-            store.approve(store.propose(body).entry)
+            refused = store.propose(body)
+            self.assertEqual(refused.status, "invalid", "a marker line is refused before it is written")
+            self.assertIn("marker", refused.detail)
+            self.assertEqual(store.propose(f"Inline {render.END} is only text.").status, "added")
+
+            # Put there by hand, it is an invalid entry: reported, and never written to an agent file.
+            good = store.propose("Use pnpm, not npm.").entry
+            store.approve(good)
+            forged = root / ".memory/entries/forged.md"
+            forged.write_text(
+                (root / good.rel).read_text().replace("Use pnpm, not npm.", body).replace(good.id, "mem_forged01")
+            )
+            store = Store(root, store.settings)
+            self.assertTrue(next(e for e in store.approved if e.id == "mem_forged01").problems)
             sync(store)
-            self.assertEqual(sync(store), [], "the block is still found and still matches")
             text = (root / "AGENTS.md").read_text()
-            self.assertEqual(text.count("\n" + render.END + "\n"), 1)
-            self.assertIn("  " + render.END, text)
-            store.retire(store.approved[0])
-            sync(store)
-            self.assertEqual((root / "AGENTS.md").read_text(), "# Agents\n")
+            self.assertEqual(text.count(render.END), 1)
+            self.assertNotIn("imitates the markers", text)
+            self.assertEqual(run_cli(["scan", "--no-config"])[0], 1)
 
     def test_scopes_never_become_files_inside_git_or_the_store(self):
         with TempRepo({".git/hooks/x": "", "docs/x": ""}) as root, as_user(ADA):

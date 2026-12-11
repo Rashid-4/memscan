@@ -565,6 +565,9 @@ def status(store: Store, outputs: list[Output] | None = None) -> list[Change]:
 
 def apply(store: Store, changes: list[Change]) -> None:
     """Write the changes and record what is now managed."""
+    if store.log_unreadable:
+        # With no log, no approval is known, and "nothing is approved" would empty every agent file.
+        raise StoreError(f"{STORE_DIR}/decisions.log could not be read, so nothing was written; fix the log first")
     for c in changes:
         if c.action == "ok":
             continue

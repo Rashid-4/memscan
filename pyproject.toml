@@ -48,7 +48,7 @@ where = ["src"]
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-src = ["src", "tests"]
+src = ["src", "tests", "team"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "B", "I", "UP", "SIM", "RUF", "S", "PL", "C4", "PIE", "RET", "PERF"]
@@ -71,7 +71,7 @@ strict = true
 warn_unreachable = true
 
 [tool.coverage.run]
-source = ["memscan"]
+source = ["memscan", "memscan_team"]
 branch = true
 
 [tool.coverage.report]

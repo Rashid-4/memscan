@@ -7,26 +7,23 @@ import contextlib
 import json
 import os
 import sys
-import traceback
 from pathlib import Path
 from typing import Any
 
-from . import __version__, baseline, cli_memory, config, fix, inspect_mcp, report
+from . import __version__, baseline, cli_memory, cli_team, config, fix, inspect_mcp, pipeline, report
 from .catalog import RULES
 from .cliutil import EXIT_ERROR, EXIT_FINDINGS, EXIT_OK
 from .cliutil import err as _err
 from .cliutil import silence_stdout as _silence_stdout
 from .cliutil import warn as _warn
 from .cliutil import write as _write
-from .config import MemoryConfig
-from .discovery import atomic_write, discover, display_path
+from .discovery import atomic_write, discover
 from .engine import scan_files, sort_findings
-from .memory import policy
-from .memory.store import ENTRIES, INBOX, SHARED, STORE_DIR, Store, StoreError, _is_real_dir, find_root
+from .memory.store import Store, StoreError
 from .models import AgentFile, Finding, Severity
 from .textutil import visible
 
-COMMANDS = ("scan", "baseline", "mcp", "fix", "init", "rules", "files", *cli_memory.COMMANDS)
+COMMANDS = ("scan", "baseline", "mcp", "fix", "init", "rules", "files", "team", *cli_memory.COMMANDS)
 
 
 def _severity(value: str) -> Severity | None:
@@ -127,6 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.set_defaults(func=cmd_init)
 
     cli_memory.add_parsers(sub)
+    cli_team.add_parsers(sub)
 
     scan = sub.add_parser("scan", help="scan agent files and the memory store for findings (the default command)")
     _add_common_args(scan)
@@ -223,104 +221,20 @@ def _discover(args: argparse.Namespace, cfg: config.Config) -> tuple[list[AgentF
 
 def cmd_scan(args: argparse.Namespace) -> int:
     cfg = _load_config(args)
-    files, warnings = _discover(args, cfg)
-    result = scan_files(files)
-    warnings = warnings + result.warnings
-    found, notes, managed = _memory_findings(args, cfg, files)
-    result.findings = sort_findings(result.findings + found)
-    warnings += notes
-    findings, suppressed, baseline_name = result.findings, 0, None
-
-    if not args.no_baseline:
-        bpath = Path(cfg.baseline or baseline.DEFAULT_NAME)
-        if bpath.exists():
-            try:
-                findings, suppressed = baseline.apply(baseline.load(bpath), result)
-            except (OSError, ValueError) as e:
-                _err(f"cannot use baseline {bpath}: {e}")
-                return EXIT_ERROR
-            baseline_name = str(bpath)
-            # Files the store manages are reviewed through the store; reporting them as drift too is noise.
-            findings = [f for f in findings if not (f.rule.id in ("MS701", "MS704") and _is_managed(f.path, managed))]
-        elif cfg.baseline:
-            _err(f"baseline file not found: {bpath}")
-            return EXIT_ERROR
-
-    if not files:
-        where = ", ".join(args.paths) + (" and your home directory" if args.home else "")
-        warnings.append(f"no agent instruction, memory or MCP config files found under {where}")
-    return _emit(args, cfg, files, findings, warnings, suppressed=suppressed, baseline_name=baseline_name)
-
-
-MAX_STORES = 20
-
-
-def _memory_settings(root: Path, args: argparse.Namespace, cfg: config.Config, warnings: list[str]) -> MemoryConfig:
-    """[memory] settings for a store. One that is not in the current directory has its own config file."""
-    if root == Path(os.path.abspath(".")) or args.no_config or args.config:
-        return cfg.memory
     try:
-        return config.load(None, cwd=root).memory
-    except config.ConfigError as e:
-        warnings.append(f"using default memory settings for {display_path(root)}: {e}")
-        return MemoryConfig()
-
-
-def _memory_findings(
-    args: argparse.Namespace, cfg: config.Config, files: list[AgentFile]
-) -> tuple[list[Finding], list[str], set[str]]:
-    """Store rules for every memory store at, above or below the scanned paths, and generated memory that no
-    store accounts for. Returns (findings, warnings, paths the stores manage, for the baseline)."""
-    found: list[Finding] = []
-    warnings: list[str] = []
-    roots: dict[Path, None] = {}
-    for p in args.paths:
-        here = Path(os.path.abspath(p))
-        base = here if here.is_dir() else here.parent
-        link = base / STORE_DIR
-        if link.is_symlink():
-            found.append(
-                Finding(
-                    RULES["MS801"],
-                    display_path(link),
-                    1,
-                    1,
-                    f"{STORE_DIR} is a symlink. A memory store is never read through one, so none of its "
-                    "rules are being checked; make it a real directory",
-                    RULES["MS801"].severity,
-                    "",
-                    "store-symlink",
-                )
-            )
-        root = find_root(base)
-        if root is not None:
-            roots[root] = None
-    for f in files:  # stores below the scanned paths, such as packages in a monorepo
-        parts = f.path.parts
-        if STORE_DIR in parts[:-1]:
-            root = Path(*parts[: parts.index(STORE_DIR)])
-            if _is_real_dir(root / STORE_DIR):
-                roots[root] = None
-    if len(roots) > MAX_STORES:
-        warnings.append(f"found {len(roots)} memory stores; only the first {MAX_STORES} were checked")
-
-    planned: set[str] = set()
-    managed: set[str] = set()
-    for root in list(roots)[:MAX_STORES]:
-        store = Store(root, _memory_settings(root, args, cfg, warnings))
-        more, notes, outputs = policy.check(store, files)
-        found += more
-        warnings += notes
-        planned |= {display_path(root / o.path) for o in outputs}
-        # Entries and the files memscan owns outright are reviewed through the store, not the baseline.
-        managed |= {display_path(store.dir / sub) + "/" for sub in (ENTRIES, INBOX, SHARED)}
-        managed |= {display_path(root / o.path) for o in outputs if o.kind == "file"}
-    found += policy.unaccounted(files, planned, have_store=bool(roots))
-    return found, warnings, managed
-
-
-def _is_managed(path: str, managed: set[str]) -> bool:
-    return path in managed or any(m.endswith("/") and path.startswith(m) for m in managed)
+        run = pipeline.scan(
+            args.paths,
+            cfg,
+            home=args.home,
+            use_baseline=not args.no_baseline,
+            own_config=not (args.no_config or args.config),
+        )
+    except pipeline.BaselineError as e:
+        _err(str(e))
+        return EXIT_ERROR
+    return _emit(
+        args, cfg, run.files, run.findings, run.warnings, suppressed=run.suppressed, baseline_name=run.baseline
+    )
 
 
 def _emit(
@@ -683,7 +597,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:  # pragma: no cover - last-resort guard so CI sees exit 2, not a crash
         if os.environ.get("MEMSCAN_DEBUG"):
             raise
+        # Through _err only: the message may quote a scanned file or a server's answer, byte for byte.
         _err(f"internal error: {type(e).__name__}: {e}")
         print("Set MEMSCAN_DEBUG=1 for a traceback, and please report it.", file=sys.stderr)
-        traceback.print_exc(limit=0, file=sys.stderr)
         return EXIT_ERROR

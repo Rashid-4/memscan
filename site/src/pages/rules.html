@@ -1,20 +1,19 @@
 <div class="wrap doc">
-  <nav class="doc-nav" aria-label="Documentation">
-    <p>Docs</p>
-    <a href="/docs/#quick-start">Quick start</a>
-    <a href="/docs/#config">Configuration</a>
-    <a href="/docs/#ignore">Ignoring findings</a>
-    <a href="/docs/#baseline">Baseline</a>
-    <a href="/docs/#github-action">GitHub Action</a>
-    <p>Rules</p>
-    <a href="#top" aria-current="true">All {{rule_count}} rules</a>
-  </nav>
-  <article class="prose" id="top">
+  <div class="doc-side">
+    <button class="doc-toggle" type="button" aria-expanded="false" aria-controls="doc-nav" data-doc-toggle>Categories<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6.5 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <nav class="doc-nav" id="doc-nav" aria-label="Rule categories" data-doc-nav>
+      <p>Rules</p>
+{{rule_nav}}
+      <p>Using rules</p>
+      <a href="/docs/#report">Reading a report</a>
+      <a href="/docs/#config">Configuration</a>
+      <a href="/docs/#ignore">Ignoring findings</a>
+      <a href="/docs/#baseline">Baseline</a>
+    </nav>
+  </div>
+  <article class="prose">
     <h1>Rules</h1>
-    <p class="lead">Each rule has a stable ID you can use with <code>--disable</code>, <code>[severity]</code> and <code>[[ignore]]</code>. The severity shown is the default; some findings are raised when the context makes them worse.</p>
-    <div class="rule-filter" role="group" aria-label="Filter by category" data-rule-filter>{{rule_filter}}</div>
-    <div data-rules>
+    <p class="lead">All {{rule_count}} rules, grouped by what they look for. Each has a stable ID you can use with <code>--disable</code>, <code>[severity]</code> and <code>[[ignore]]</code>. The severity shown is the default; some findings are raised when the context makes them worse.</p>
 {{rules}}
-    </div>
   </article>
 </div>

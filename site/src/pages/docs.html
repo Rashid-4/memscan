@@ -1,39 +1,43 @@
 <div class="wrap doc">
-  <nav class="doc-nav" aria-label="Documentation" data-doc-nav>
-    <p>Start</p>
-    <a href="#install">Install</a>
-    <a href="#quick-start">Quick start</a>
-    <p>Memory</p>
-    <a href="#memory">How the store works</a>
-    <a href="#capture">Capture and propose</a>
-    <a href="#review">Review</a>
-    <a href="#sync">Sync to agents</a>
-    <a href="#entries">Entries, scope and expiry</a>
-    <a href="#serve">MCP server for agents</a>
-    <a href="#health">Health and tests</a>
-    <a href="#shared">Share between repositories</a>
-    <a href="#memory-ci">Memory in CI</a>
-    <p>Scanner</p>
-    <a href="#report">Reading a report</a>
-    <a href="#scanned">What gets scanned</a>
-    <a href="#fix">Fix hidden characters</a>
-    <a href="#mcp">Inspect MCP servers</a>
-    <p>Configure</p>
-    <a href="#config">Configuration file</a>
-    <a href="#ignore">Ignoring findings</a>
-    <a href="#baseline">Baseline</a>
-    <a href="#home">Your home directory</a>
-    <p>Automate</p>
-    <a href="#github-action">GitHub Action</a>
-    <a href="#pre-commit">pre-commit</a>
-    <a href="#other-ci">Other CI</a>
-    <a href="#formats">Output formats</a>
-    <a href="#exit-codes">Exit codes</a>
-    <p>Reference</p>
-    <a href="#safety">Safety guarantees</a>
-    <a href="#limits">Limitations</a>
-    <a href="/rules/">Rules</a>
-  </nav>
+  <div class="doc-side">
+    <button class="doc-toggle" type="button" aria-expanded="false" aria-controls="doc-nav" data-doc-toggle>On this page<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6.5 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <nav class="doc-nav" id="doc-nav" aria-label="Documentation" data-doc-nav>
+      <p>Start</p>
+      <a href="#install">Install</a>
+      <a href="#quick-start">Quick start</a>
+      <p>Memory</p>
+      <a href="#memory">How the store works</a>
+      <a href="#capture">Capture and propose</a>
+      <a href="#review">Review</a>
+      <a href="#sync">Sync to agents</a>
+      <a href="#entries">Entries, scope and expiry</a>
+      <a href="#serve">MCP server for agents</a>
+      <a href="#health">Health and tests</a>
+      <a href="#shared">Share between repositories</a>
+      <a href="#memory-ci">Memory in CI</a>
+      <a href="#team">Team server</a>
+      <p>Scanner</p>
+      <a href="#report">Reading a report</a>
+      <a href="#scanned">What gets scanned</a>
+      <a href="#fix">Fix hidden characters</a>
+      <a href="#mcp">Inspect MCP servers</a>
+      <p>Configure</p>
+      <a href="#config">Configuration file</a>
+      <a href="#ignore">Ignoring findings</a>
+      <a href="#baseline">Baseline</a>
+      <a href="#home">Your home directory</a>
+      <p>Automate</p>
+      <a href="#github-action">GitHub Action</a>
+      <a href="#pre-commit">pre-commit</a>
+      <a href="#other-ci">Other CI</a>
+      <a href="#formats">Output formats</a>
+      <a href="#exit-codes">Exit codes</a>
+      <p>Reference</p>
+      <a href="#safety">Safety guarantees</a>
+      <a href="#limits">Limitations</a>
+      <a href="/rules/">Rules</a>
+    </nav>
+  </div>
 
   <article class="prose">
     <h1>Documentation</h1>
@@ -108,14 +112,14 @@ agents = ["agents-md", "claude"]</pre>
     <table>
       <thead><tr><th>Agent</th><th>Written to</th><th>Path-scoped memory</th></tr></thead>
       <tbody>
-        <tr><td><code>agents-md</code></td><td>A marked block in <code>AGENTS.md</code>. Read by Codex, Cursor, Copilot, Devin (Windsurf), Cline, Kiro, Zed and others.</td><td>A block in that directory’s <code>AGENTS.md</code> when the scope is one directory; otherwise a labelled section in the root file.</td></tr>
-        <tr><td><code>claude</code></td><td><code>.claude/rules/memscan-memory.md</code></td><td><code>.claude/rules/memscan-*.md</code> with <code>paths:</code></td></tr>
-        <tr><td><code>cursor</code></td><td><code>.cursor/rules/memscan-memory.mdc</code>, <code>alwaysApply: true</code></td><td><code>.mdc</code> files with <code>globs:</code></td></tr>
-        <tr><td><code>copilot</code></td><td><code>.github/instructions/memscan-memory.instructions.md</code></td><td><code>applyTo:</code></td></tr>
-        <tr><td><code>gemini</code></td><td>A marked block in <code>GEMINI.md</code></td><td>As for <code>agents-md</code></td></tr>
-        <tr><td><code>windsurf</code></td><td><code>.windsurf/rules/memscan-memory.md</code> (<code>.devin/rules</code> if the repository has a <code>.devin</code> directory)</td><td>One <code>trigger: glob</code> file per glob</td></tr>
-        <tr><td><code>cline</code></td><td><code>.clinerules/memscan-memory.md</code></td><td><code>paths:</code></td></tr>
-        <tr><td><code>kiro</code></td><td><code>.kiro/steering/memscan-memory.md</code></td><td><code>inclusion: fileMatch</code></td></tr>
+        <tr><td><code>agents-md</code></td><td data-label="Written to">A marked block in <code>AGENTS.md</code>. Read by Codex, Cursor, Copilot, Devin (Windsurf), Cline, Kiro, Zed and others.</td><td data-label="Path-scoped memory">A block in that directory’s <code>AGENTS.md</code> when the scope is one directory; otherwise a labelled section in the root file.</td></tr>
+        <tr><td><code>claude</code></td><td data-label="Written to"><code>.claude/rules/memscan-memory.md</code></td><td data-label="Path-scoped memory"><code>.claude/rules/memscan-*.md</code> with <code>paths:</code></td></tr>
+        <tr><td><code>cursor</code></td><td data-label="Written to"><code>.cursor/rules/memscan-memory.mdc</code>, <code>alwaysApply: true</code></td><td data-label="Path-scoped memory"><code>.mdc</code> files with <code>globs:</code></td></tr>
+        <tr><td><code>copilot</code></td><td data-label="Written to"><code>.github/instructions/memscan-memory.instructions.md</code></td><td data-label="Path-scoped memory"><code>applyTo:</code></td></tr>
+        <tr><td><code>gemini</code></td><td data-label="Written to">A marked block in <code>GEMINI.md</code></td><td data-label="Path-scoped memory">As for <code>agents-md</code></td></tr>
+        <tr><td><code>windsurf</code></td><td data-label="Written to"><code>.windsurf/rules/memscan-memory.md</code> (<code>.devin/rules</code> if the repository has a <code>.devin</code> directory)</td><td data-label="Path-scoped memory">One <code>trigger: glob</code> file per glob</td></tr>
+        <tr><td><code>cline</code></td><td data-label="Written to"><code>.clinerules/memscan-memory.md</code></td><td data-label="Path-scoped memory"><code>paths:</code></td></tr>
+        <tr><td><code>kiro</code></td><td data-label="Written to"><code>.kiro/steering/memscan-memory.md</code></td><td data-label="Path-scoped memory"><code>inclusion: fileMatch</code></td></tr>
       </tbody>
     </table>
     <p>Agents read each other’s files, so the same memory in two files would be loaded, and paid for, twice. memscan works out what each agent already receives and writes only the rest:</p>
@@ -143,7 +147,7 @@ approved_by: Grace Hopper &lt;grace@example.com&gt;
 approved: 2026-12-11
 ---
 Use pnpm, not npm. The lockfile is pnpm-lock.yaml.</pre>
-    <table>
+    <table class="wide">
       <thead><tr><th>Field</th><th>Meaning</th></tr></thead>
       <tbody>
         <tr><td><code>id</code>, <code>created</code></td><td>Required. The id is derived from the text when memscan creates the entry.</td></tr>
@@ -216,6 +220,19 @@ path = "../platform"        # or a directory on disk</pre>
       </tbody>
     </table>
     <p>Content rules apply to entries too, so a proposal committed with a blocking finding fails as it would anywhere else. <code>memscan diff --base origin/main</code> summarises how a branch changes memory; add <code>--markdown "$GITHUB_STEP_SUMMARY"</code> to put it on the pull request. It reads the base commit from git objects, so the checkout needs history (<code>fetch-depth: 0</code>). The workflow <code>memscan init</code> writes does all of this.</p>
+
+    <h2 id="team">Team server</h2>
+    <p>Review inside each repository stops scaling once there are many of them. memscan Team is a server you run yourself that gives an organisation one inbox for proposals from every repository, person and agent; approval rules that say which reviewers must approve, and how many, per repository or directory; search across all memory in effect; the state of every repository’s scan; Slack and webhook notifications; single sign-on; and an audit log you can export.</p>
+    <p>Git stays the source of truth, and the server holds no repository credentials. Each repository’s CI sends it a snapshot and fetches the reviewers’ decisions, which become an ordinary pull request:</p>
+<pre>python -m pip install . ./team                                      # the server, from a checkout of the repository
+memscan-team --config team.toml user add ada@example.com --role admin
+memscan-team --config team.toml serve                               # one process, one SQLite file; put TLS in front
+
+memscan team init --url https://memory.example.com --repo acme/web  # in each repository
+memscan team login --url https://memory.example.com                 # on your machine, with your sign-in key
+memscan team propose "Use pnpm, not npm."                           # agents: memscan serve --team</pre>
+    <p><code>memscan team init</code> adds a <code>[team]</code> table to <code>.memscan.toml</code> and writes a workflow that runs <code>memscan team push</code> and <code>memscan team apply</code> on the default branch, then opens one pull request with whatever the reviewers decided. Save the repository’s token as the secret <code>MEMSCAN_TEAM_TOKEN</code>.</p>
+    <p>The repository treats what the server sends as untrusted. A decision applies only to exactly the text that was reviewed; every approval goes through the repository’s own scan and its <code>second-reviewer</code> rule again; a rejection never revokes memory the repository approved itself; and <code>push</code> never sends memory that holds a detected credential. The workflow never runs on pull requests and names the one address the token may be sent to. The <a href="{{repo_url}}/blob/main/docs/team.md">Team guide</a> covers rules, single sign-on, notifications, the API and the full security model.</p>
 
     <h2 id="report">Reading a report</h2>
     <p>Findings are grouped by file, most severe first. Each one has a severity, a <code>line:column</code> location, a rule ID and a message, followed by the line it was found on:</p>
@@ -355,7 +372,7 @@ jobs:
     paths: [memscan.json]</pre>
 
     <h2 id="formats">Output formats</h2>
-    <table>
+    <table class="wide">
       <thead><tr><th>Option</th><th>Output</th></tr></thead>
       <tbody>
         <tr><td><code>--format text</code></td><td>The human-readable report (default). Coloured in a terminal; set <code>NO_COLOR=1</code> to turn colour off.</td></tr>

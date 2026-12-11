@@ -24,8 +24,10 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from ..textutil import visible
 
@@ -73,6 +75,11 @@ _TAG = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}\Z")
 _PLAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./@<>+*()-]*(?: [A-Za-z0-9_./@<>+*()-]+)*\Z")
 _YAML_WORDS = {"true", "false", "null", "yes", "no", "on", "off", "y", "n"}
 _BULLET = re.compile(r"^(?:#{1,6}|[-*+]|\d{1,3}[.)])[ \t]+")
+# A line that would end or start the block memscan manages in an agent file.
+_BLOCK_MARKER = re.compile(r"(?m)^\ufeff?<!-- memscan:memory:(?:start|end) -->[ \t]*$")
+# What a reviewer is shown about a memory, beyond its text.
+REVIEWED = ("type", "author", "source", "session", "origin", "evidence", "expires")
+REVIEWED_LISTS = ("paths", "agents", "tags", "supersedes")
 
 
 @dataclass(frozen=True)
@@ -156,7 +163,10 @@ def inline(text: str, limit: int = 200) -> str:
     """A field value for one line of output: as shown(), with every run of whitespace, including line
     breaks, collapsed to a space. Front matter and log values are untrusted, and a line break in one
     would let it start a line of its own in a terminal or a CI log."""
-    return shown(" ".join(str(text).split()), limit)
+    text = str(text)
+    if len(text) > limit * 4 + 2048:
+        text = text[: limit * 4 + 2048]  # only `limit` characters are kept; do not scan megabytes to get them
+    return shown(" ".join(text.split()), limit)
 
 
 def today() -> dt.date:
@@ -194,6 +204,25 @@ def fingerprint(body: str) -> str:
     norm = " ".join(body.split()).casefold()
     norm = _BULLET.sub("", norm).strip(" .;:!,")
     return hashlib.sha256(norm.encode("utf-8", "surrogatepass")).hexdigest()[:20]
+
+
+def review_digest(fields: Mapping[str, Any]) -> str:
+    """One identity for everything a reviewer is shown about a memory: its exact text, kind, scope, expiry,
+    what it replaces and where it came from. A decision made somewhere else (on a memscan Team server)
+    applies to an entry only while this still matches, so nothing can change between review and approval.
+    The fingerprint is not enough for that: it deliberately ignores case, spacing and punctuation."""
+    canon: list[Any] = [normalize_body(str(fields.get("body", "")))]
+    canon += [str(fields.get(key, "")) for key in REVIEWED]
+    canon += [[str(v) for v in (fields.get(key) or ())] for key in REVIEWED_LISTS]
+    return hashlib.sha256(json.dumps(canon, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def reviewed(e: Entry) -> dict[str, Any]:
+    """The fields of an entry that review_digest() covers."""
+    out: dict[str, Any] = {"body": e.body}
+    out.update({key: getattr(e, key) for key in REVIEWED})
+    out.update({key: list(getattr(e, key)) for key in REVIEWED_LISTS})
+    return out
 
 
 def new_id(body: str) -> str:
@@ -377,6 +406,9 @@ def validate(entry: Entry) -> list[Problem]:
         bad("the entry has no text", entry.body_line)
     elif len(entry.body) > MAX_BODY:
         bad(f"the text is {len(entry.body)} characters; keep a memory under {MAX_BODY}", entry.body_line)
+    elif _BLOCK_MARKER.search(entry.body):
+        # Written into an agent file, that line would close the managed block early.
+        bad("the text contains a 'memscan:memory' marker line, which agent files reserve", entry.body_line)
     return out
 
 

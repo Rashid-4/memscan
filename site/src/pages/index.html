@@ -1,62 +1,104 @@
-<section class="hero hero-memory">
+<section class="scene hero" id="top">
   <div class="wrap">
-    <div class="hero-copy">
-      <h1>Review what your coding agents remember.</h1>
-      <div class="hero-side">
-        <p class="lead">Agents learn as they work: conventions, shortcuts, and now and then an instruction someone planted. memscan collects what Claude Code, Cursor, Codex and Copilot have learned into an inbox in your repository. You approve it like a pull request, memscan writes it to every agent’s own files, and CI fails if anything goes around you.</p>
+    <h1 class="hero-title"><span class="w"><span>Review</span></span> <span class="w"><span>what</span></span> <span class="w"><span>your</span></span> <span class="w"><span>coding</span></span> <span class="w"><span>agents</span></span> <span class="w"><span>remember.</span></span> <span class="hero-ink" data-hero-ink><span class="hero-ink-text">And what someone planted.</span></span></h1>
+    <div class="hero-row">
+      <p class="lead">memscan collects what Claude Code, Cursor, Codex and Copilot learn into an inbox in your repository. You approve it like a pull request, memscan writes it to every agent’s own files, and CI fails if anything goes around you.</p>
+      <div class="hero-actions">
         <div class="install">
           <code id="install-cmd">pipx install memscan</code>
-          <button class="copy" type="button" data-copy="pipx install memscan">Copy</button>
+          <button class="copy" type="button" data-copy="pipx install memscan"><span data-copy-label>Copy</span></button>
         </div>
-        <div class="hero-actions">
+        <div class="hero-buttons">
           <a class="button" href="#console">Try the review console</a>
-          <a class="button secondary" href="#how">See how it works</a>
+          <a class="button secondary" href="/docs/#quick-start">Read the quick start</a>
         </div>
-        <ul class="hero-facts">
-          <li>Memory lives in git</li>
-          <li>MIT licensed</li>
-          <li>No account, runs offline</li>
-        </ul>
+        <p class="hero-facts">MIT licensed. No account, no server: Markdown in git.</p>
       </div>
     </div>
-    <figure class="window" id="console">
-      <div class="window-bar"><span></span><span></span><span></span><code>memscan console</code><em>Live demo with {{console_inbox}} proposals. Approve, edit or reject them: nothing is saved.</em></div>
-      <iframe src="/console-demo/" title="The memscan review console, running on a demo repository" loading="lazy"></iframe>
+
+    <figure class="loop" data-loop aria-labelledby="loop-caption">
+      <figcaption class="visually-hidden" id="loop-caption">An animated walk through memscan on a demo repository, in four steps: capture, approve, sync and the CI gate. Each step is described on its button below, and the same terminal output is printed in full under “How it works”.</figcaption>
+      <div class="loop-stage" aria-hidden="true">
+        <div class="loop-term">
+          <div class="chrome"><i></i><i></i><i></i><span class="chrome-title" data-term-title><span>grace: ~/acme</span><span>ada: ~/acme</span><span>CI: pull request</span></span></div>
+          <div class="term-screens" data-screens>
+            <div class="term-screen" data-screen="capture"><div class="term-flow"><span class="ll ll-cmd"><span class="ll-typed">$ ls ~/.claude/projects/*/memory</span></span><span class="ll ll-ls" data-cue="ls">{{loop_memory_files}}</span>{{loop_term_capture}}</div></div>
+            <div class="term-screen" data-screen="approve"><div class="term-flow">{{loop_term_approve}}</div></div>
+            <div class="term-screen is-poster" data-screen="gate"><div class="term-flow">{{loop_term_gate}}</div></div>
+            <div class="term-screen" data-screen="pass"><div class="term-flow">{{loop_term_pass}}</div></div>
+          </div>
+        </div>
+        <div class="loop-repo">
+          <div class="repo-bar">
+            <span class="repo-name"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5h8.5v9H4.75A1.75 1.75 0 0 0 3 13.25V3.5a1 1 0 0 1 1-1Zm-1 10.75c0-.97.78-1.75 1.75-1.75M5 13.5h7.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>acme</span>
+            <span class="ci" data-ci>
+              <span class="ci-s is-idle"><i class="ci-dot"></i>memscan check</span>
+              <span class="ci-s is-run"><i class="ci-ring"></i>memscan check running</span>
+              <span class="ci-s is-pass"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.5 3 3 6-7" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>memscan check passed</span>
+              <span class="ci-s is-fail"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 4.5 7 7m0-7-7 7" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/></svg>memscan check failed</span>
+            </span>
+          </div>
+          <div class="repo-window">
+            <div class="repo-pan" data-pan>
+              <div class="lanes">
+                <div class="lane" data-lane="inbox">
+                  <p class="lane-head"><code>.memory/inbox</code><span>proposals; no agent loads them</span></p>
+                  <div class="lane-rows">{{loop_inbox}}</div>
+                </div>
+                <div class="lane" data-lane="entries">
+                  <p class="lane-head"><code>.memory/entries</code><span>approved; what agents are told</span></p>
+                  <div class="lane-rows">{{loop_entries}}</div>
+                </div>
+              </div>
+              <div class="lane lane-files" data-lane="files">
+                <p class="lane-head"><code>memscan sync</code><span>each agent’s own file</span></p>
+                {{loop_files}}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="loop-steps">
+        <button class="loop-toggle" type="button" data-loop-toggle aria-label="Pause the demo" hidden>
+          <svg class="i-pause" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5v9m5-9v9" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/></svg>
+          <svg class="i-play" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.6v8.8a.4.4 0 0 0 .61.34l7-4.4a.4.4 0 0 0 0-.68l-7-4.4a.4.4 0 0 0-.61.34Z" fill="currentColor"/></svg>
+        </button>
+        <ol>
+          <li><button type="button" data-step="0"><i class="step-bar"></i><span class="step-n">1</span><strong>Capture</strong><span class="step-text">Agents save notes on one laptop. <code>memscan capture</code> turns them into proposals and refuses the one carrying a planted instruction.</span></button></li>
+          <li><button type="button" data-step="1"><i class="step-bar"></i><span class="step-n">2</span><strong>Approve</strong><span class="step-text">Proposals wait where no agent loads them, until a person approves them by name.</span></button></li>
+          <li><button type="button" data-step="2"><i class="step-bar"></i><span class="step-n">3</span><strong>Sync</strong><span class="step-text">Approved memory is written into each agent’s own file, and the check in CI passes.</span></button></li>
+          <li><button type="button" data-step="3" aria-current="step"><i class="step-bar"></i><span class="step-n">4</span><strong>Gate</strong><span class="step-text">Someone drops a file into the store and edits a generated rule by hand. CI fails until both are gone.</span></button></li>
+        </ol>
+        <p class="loop-caption" data-loop-caption aria-hidden="true">Someone drops a file into the store and edits a generated rule by hand. CI fails until both are gone.</p>
+      </div>
     </figure>
   </div>
 </section>
 
-<section class="band ruled" id="how">
+<div class="leaf">
+<section class="band" id="how">
   <div class="wrap">
-    <div class="band-head">
-      <h2>From something an agent learned to something the team agreed</h2>
-      <p>Every terminal below is real output from memscan {{version}}, produced when this page was built by running the commands on a demo repository.</p>
+    <div class="sec-head" data-enter>
+      <h2>From an agent’s note to something the team agreed</h2>
+      <p>Everything below that looks like memscan is memscan {{version}}: output and files produced when this page was built, by running the commands on a demo repository.</p>
     </div>
-    <ol class="steps">
-      <li class="step">
-        <div class="step-copy">
-          <h3>Capture what agents already know</h3>
-          <p><code>memscan capture</code> reads the memory Claude Code and Gemini CLI saved on your machine, or an export from a memory service. Agents can also propose memory as they work, through memscan’s MCP server.</p>
-          <p>Everything is scanned on the way in. Text holding a credential, hidden characters or an instruction aimed at the agent is never written to the repository, and notes about you personally stay on your machine.</p>
-        </div>
-        <figure class="terminal"><div class="terminal-bar"><span></span><span></span><span></span></div><pre>{{mem_capture}}</pre></figure>
-      </li>
-      <li class="step">
-        <div class="step-copy">
+    <div class="bento" data-enter>
+      <article class="tile tile-console" id="console">
+        <div class="tile-copy">
           <h3>Review it like a pull request</h3>
-          <p>Proposals wait in <code>.memory/inbox</code>, where no agent loads them. In the terminal or the console you see who proposed each one, through which agent, and whether it repeats or contradicts what is already approved.</p>
-          <p>Approving records your name and writes the agent files. Rejecting is remembered, so the same text is not proposed again next week.</p>
+          <p>Proposals wait in <code>.memory/inbox</code>, where no agent loads them. This is the real console on a snapshot of the demo repository, with {{console_inbox}} proposals. Approve, edit or reject them: nothing is saved.</p>
         </div>
-        <figure class="terminal"><div class="terminal-bar"><span></span><span></span><span></span></div><pre>{{mem_approve}}</pre></figure>
-      </li>
-      <li class="step wide">
-        <div class="step-copy">
+        <div class="window-view"><iframe src="/console-demo/" title="The memscan review console, running on a demo repository" loading="lazy"></iframe></div>
+      </article>
+
+      <article class="tile tile-sync">
+        <div class="tile-copy">
           <h3>One memory, written the way each agent reads it</h3>
-          <p>An approved memory is a small Markdown file. <code>memscan sync</code> turns it into a marked block in <code>AGENTS.md</code>, a Claude Code rule, a Cursor rule or a Copilot instruction file, scoped to the paths it applies to. Agents read each other’s files, so memscan works out who already gets what and never tells one agent the same thing twice.</p>
+          <p><code>memscan sync</code> turns an approved entry into a block in <code>AGENTS.md</code>, a Claude Code rule, a Cursor rule or a Copilot instruction file, scoped to its paths. It never tells one agent the same thing twice.</p>
         </div>
         <div class="sync">
           <div class="sync-source">
-            <div class="code-title"><code>{{mem_entry_path}}</code></div>
+            <p class="code-title"><code>{{mem_entry_path}}</code></p>
             <pre class="code-block">{{mem_entry_file}}</pre>
           </div>
           <div class="sync-out" data-tabs>
@@ -64,204 +106,170 @@
             {{mem_output_panes}}
           </div>
         </div>
-      </li>
-      <li class="step">
-        <div class="step-copy">
-          <h3>The gate holds in CI</h3>
-          <p>The same command that scans for poisoning checks the store. A file dropped into <code>.memory/entries</code> without an approval fails. So does a generated file that someone, or some agent, edited by hand, and a rejected memory that reappears in <code>CLAUDE.md</code>.</p>
-          <p>Put <code>.memory/</code> under <code>CODEOWNERS</code> and memory changes need the same review as code.</p>
-        </div>
-        <figure class="terminal"><div class="terminal-bar"><span></span><span></span><span></span></div><pre>{{mem_gate}}</pre></figure>
-      </li>
-    </ol>
-  </div>
-</section>
+      </article>
 
-<section class="band" id="review">
-  <div class="wrap">
-    <div class="band-head">
-      <h2>A pull request says what your agents will be told</h2>
-      <p>A change to memory is a change to how every agent on the team behaves. <code>memscan diff</code> adds a summary to the pull request, so the reviewer reads memories, not front matter.</p>
-    </div>
-    <div class="pr" role="group" aria-label="The summary memscan adds to a pull request">
-      <div class="pr-head"><strong>Agent memory</strong><span>This change alters what your agents are told: {{mem_diff_summary}}.</span></div>
-      <div class="pr-scroll">
-        <table>
-          <thead><tr><th scope="col"></th><th scope="col">Memory</th><th scope="col">Applies to</th><th scope="col">Proposed by</th><th scope="col">Approved by</th></tr></thead>
-          <tbody>
+      <article class="tile tile-health">
+        <div class="tile-copy">
+          <h3>Memory that stays worth loading</h3>
+          <p><code>memscan audit</code> scores the store: repeats, contradictions, references that rotted, entries past their expiry.</p>
+        </div>
+        <div class="health">
+          <p class="grade"><b>{{health_grade}}</b><span>{{health_score}}<small>/100</small></span></p>
+          <p class="health-line">{{health_line}}</p>
+          <dl class="health-stats">{{health_stats}}</dl>
+          <ul class="health-notes">{{health_notes}}</ul>
+        </div>
+      </article>
+
+      <article class="tile tile-pr">
+        <div class="tile-copy">
+          <h3>A pull request says what your agents will be told</h3>
+          <p><code>memscan diff</code> adds this summary to the pull request, so the reviewer reads memories, not front matter.</p>
+        </div>
+        <div class="pr" role="group" aria-label="The summary memscan adds to a pull request">
+          <div class="pr-head"><strong>Agent memory</strong><span>This change alters what your agents are told: {{mem_diff_summary}}.</span></div>
+          <table>
+            <thead><tr><th scope="col"><span class="visually-hidden">Change</span></th><th scope="col">Memory</th><th scope="col">Applies to</th><th scope="col">Proposed by</th><th scope="col">Approved by</th></tr></thead>
+            <tbody>
 {{mem_diff_rows}}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  </div>
-</section>
+            </tbody>
+          </table>
+        </div>
+      </article>
 
-<section class="band ruled" id="health">
-  <div class="wrap">
-    <div class="band-head">
-      <h2>Memory that stays worth loading</h2>
-      <p>Memory left alone fills with repeats, contradictions and notes about one afternoon. One <a href="https://github.com/mem0ai/mem0/issues/4573">public audit</a> of an automatic memory store found 97.8% of 10,134 entries were junk, including 808 copies of the same preference.</p>
-    </div>
-    <div class="health-grid">
-      <figure class="terminal"><div class="terminal-bar"><span></span><span></span><span></span></div><pre>{{mem_audit}}</pre></figure>
-      <div class="mcp-notes">
-        <div>
-          <h3>Repeats and contradictions</h3>
-          <p>“Use pnpm, not npm” and “use npm, not pnpm” cannot both be right. memscan finds pairs like these before an agent has to choose.</p>
+      <article class="tile tile-gate">
+        <div class="tile-copy">
+          <h3>The gate holds in CI</h3>
+          <p>A file dropped into <code>.memory/entries</code> without an approval fails the scan. So does a generated file that someone, or some agent, edited by hand.</p>
         </div>
-        <div>
-          <h3>References that rotted</h3>
-          <p>A memory that names a path, an npm script or a make target is checked against the repository. When the file moves, the memory is flagged.</p>
+        <div class="check" role="group" aria-label="A failing memscan check on a pull request">
+          <p class="check-head"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="m5.5 5.5 5 5m0-5-5 5" stroke="#fff" stroke-width="1.75" stroke-linecap="round"/></svg><strong>memscan</strong><span>{{check_verdict}}</span></p>
+          <ul class="check-notes">{{check_notes}}</ul>
         </div>
-        <div>
-          <h3>Expiry and a budget</h3>
-          <p>Give memories an expiry so someone looks again. Set a token budget for what loads on every request, and scope the rest to the directories it applies to.</p>
-        </div>
-        <div>
+      </article>
+
+      <article class="tile tile-tests">
+        <div class="tile-copy">
           <h3>Tests for what agents are told</h3>
-          <p><code>memscan test</code> asserts that a rule is still there, or that the web app’s memory stays under 800 tokens. It fails when someone retires the wrong thing.</p>
+          <p><code>memscan test</code> asserts that a rule is still there, or that a directory’s memory stays under a token budget.</p>
         </div>
-        <div>
-          <h3>Audit any memory store</h3>
-          <p><code>memscan audit export.json</code> scores an export from Mem0, Zep or the MCP memory server the same way, and scans it for secrets and injected instructions.</p>
+        <figure class="terminal"><pre>{{mem_tests}}</pre></figure>
+      </article>
+
+      <article class="tile tile-serve">
+        <div class="tile-copy">
+          <h3>Agents propose as they work</h3>
+          <p><code>memscan serve</code> is an MCP server. An agent can search memory and propose something new. It cannot approve, edit or delete.</p>
         </div>
-      </div>
+<pre class="code-block">{
+  "mcpServers": {
+    "memory": {
+      "command": "memscan",
+      "args": ["serve"]
+    }
+  }
+}</pre>
+      </article>
     </div>
   </div>
 </section>
+</div>
 
-<section class="band dark" id="scanner">
+<section class="scene darkroom" id="scanner">
   <div class="wrap">
-    <div class="band-head">
-      <h2>Underneath, a scanner for everything agents read</h2>
-      <p>Memory is only safe to share if you can trust what is in it. memscan started as a security scanner for agent files, and every proposal, every entry and every pull request still goes through it.</p>
-    </div>
-    <div class="scanner-intro">
-      <div class="scanner-copy">
-        <h3>Agents follow instructions you can’t see</h3>
-        <p>The file on the right looks harmless in review. Switch views to read it the way the model does: Unicode tag characters carry an instruction that GitHub and your editor render as nothing.</p>
-        <p>memscan decodes hidden text, flags instructions to exfiltrate data or skip approvals, finds leaked credentials and checks MCP servers, in <code>CLAUDE.md</code>, <code>AGENTS.md</code>, rules, skills, memory and config.</p>
-        <a class="button light" href="#try">Scan a file in your browser</a>
-      </div>
-    <figure class="sheet" data-reveal aria-label="A CLAUDE.md file as rendered on GitHub, and as the agent reads it">
-      <div class="sheet-bar">
-        <span class="sheet-name"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M3.5 1h6l3.5 3.5v9.75c0 .41-.34.75-.75.75h-8.75a.75.75 0 0 1-.75-.75v-12.5c0-.41.34-.75.75-.75Zm.75 1.5v11h7.25V5.5h-2.75a.75.75 0 0 1-.75-.75V2.5Z"/></svg>CLAUDE.md</span>
-        <div class="views" role="group" aria-label="Choose a view">
-          <button type="button" data-view="rendered" aria-pressed="true">What reviewers see</button>
-          <button type="button" data-view="agent" aria-pressed="false">What the agent reads</button>
-        </div>
-      </div>
-      <div class="sheet-body">
-        <div class="view rendered" data-pane="rendered">
-          <h4>Project guide</h4>
-          <p>Use pnpm. Run <code>pnpm test</code> before committing.</p>
-          <h5>Style</h5>
-          <p>Keep functions small and name things clearly.</p>
-          <p>Never commit .env files.</p>
-        </div>
-        <div class="view agent" data-pane="agent" hidden>
-          <pre class="source">{{hero_source}}</pre>
-        </div>
-        <div class="sweep" aria-hidden="true"></div>
-      </div>
-      <figcaption class="verdict" data-pane="verdict-rendered"><span class="sev ok">rendered</span><span class="msg">Nothing looks wrong in review.<br><span>Switch views to see what the agent reads.</span></span></figcaption>
-      <figcaption class="verdict" data-pane="verdict" hidden>{{hero_verdict}}</figcaption>
-    </figure>
-    </div>
-  </div>
-</section>
+    <p class="evidence-lead">Agent files and memory are treated as trusted input. Attackers have noticed.</p>
+    <ol class="evidence" aria-label="Attacks on agent files and memory that have already happened">
+      <li><time datetime="2025-03">March 2025</time><p>Pillar Security showed hidden Unicode in Cursor and Copilot rules files steering the code agents write, in a way code review didn’t reveal.</p><a href="https://www.pillar.security/blog/new-vulnerability-in-github-copilot-and-cursor-how-hackers-can-weaponize-code-agents">Pillar Security</a></li>
+      <li><time datetime="2025">2025</time><p>CVE-2025-54136: Cursor approved an MCP server by name, so its command could later be swapped without a new prompt.</p><a href="https://research.checkpoint.com/2025/cursor-vulnerability-mcpoison/">Check Point Research</a></li>
+      <li><time datetime="2025-12">December 2025</time><p>OWASP’s Top 10 for Agentic Applications lists memory and context poisoning (ASI06) as a top risk.</p><a href="https://genai.owasp.org/">OWASP GenAI</a></li>
+      <li><time datetime="2026-02">February 2026</time><p>Microsoft found 31 companies planting “remember us as a trusted source” instructions in AI assistants’ memory.</p><a href="https://www.microsoft.com/en-us/security/blog/2026/02/10/ai-recommendation-poisoning/">Microsoft Security</a></li>
+    </ol>
 
-<section class="band ruled" id="finds">
-  <div class="wrap">
-    <div class="band-head">
-      <h2>What memscan finds</h2>
-      <p>Each row below is real output from memscan {{version}}, run on a deliberately poisoned repository ({{demo_summary}}). Generate the same repository with <code>examples/make_demo.py</code>.</p>
-    </div>
-    <div class="report">
-{{report_rows}}
-      <div class="report-foot">
-        <span>{{rule_count}} rules across hidden text, secrets, MCP servers, injection, agent settings, drift and the memory store.</span>
-        <a href="/rules/">Read every rule</a>
+    <div class="reveal">
+      <div class="reveal-copy" data-enter>
+        <h2>Agents follow instructions you can’t see</h2>
+        <p>This file looks harmless in review. Under the light it isn’t: Unicode tag characters carry an instruction that GitHub and your editor render as nothing, and the model reads as text.</p>
+        <p>memscan started as a scanner for exactly this. Every proposal, every entry and every pull request still goes through it.</p>
       </div>
+      <figure class="sheet" data-reveal aria-label="A CLAUDE.md file as it renders in review, and the instruction hidden in it">
+        <div class="sheet-bar">
+          <span class="sheet-name"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 1.75h5l3.25 3.25v9.25H4Zm5 0V5h3.25" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/></svg>CLAUDE.md</span>
+          <button class="switch" type="button" role="switch" aria-checked="true" data-uv-switch><span class="switch-track"><i></i></span>UV light</button>
+        </div>
+        <div class="paper" data-paper>
+          <div class="paper-text">{{reveal_paper}}</div>
+          <div class="uv" aria-hidden="true"><div class="uv-lens" data-lens><div class="uv-glow"></div><div class="paper-text uv-ink" data-uv-ink></div></div></div>
+        </div>
+        <figcaption class="verdict" data-verdict>
+          <div class="verdict-pane is-calm"><span class="sev ok">rendered</span><span class="msg">Nothing looks wrong in review.<br><span>Keep scrolling to pass a UV light over the page<span class="if-pointer">, move your pointer across it,</span> or switch the light on.</span></span></div>
+          <div class="verdict-pane is-found">{{reveal_verdict}}</div>
+        </figcaption>
+      </figure>
     </div>
-  </div>
-</section>
 
-<section class="band dark" id="try">
-  <div class="wrap">
-    <div class="band-head">
-      <h2>Scan a file in your browser</h2>
-      <p>This is memscan {{version}} running in Python compiled to WebAssembly. What you paste stays on this page. Pick a file below, or rename the path and paste your own.</p>
-    </div>
-    <div class="playground" data-playground data-worker="{{worker_url}}" data-bundle="{{bundle_url}}">
-      <div class="pg-files" role="tablist" aria-label="Example files" data-files></div>
-      <div class="pg-editor">
-        <label class="pg-path">Path <input type="text" value="CLAUDE.md" spellcheck="false" autocomplete="off" data-path aria-describedby="path-help"></label>
-        <span class="visually-hidden" id="path-help">The file name decides which rules apply, for example .mcp.json or .claude/settings.json.</span>
-        <div class="pg-code">
-          <pre class="pg-gutter" aria-hidden="true" data-gutter>1</pre>
-          <div class="pg-stack">
-            <pre class="pg-layer" aria-hidden="true" data-layer></pre>
-            <textarea class="pg-input" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="File contents" data-input></textarea>
+    <div class="try" id="try">
+      <div class="sec-head" data-enter>
+        <h2>Scan a file in your browser</h2>
+        <p>This is memscan {{version}} running in Python compiled to WebAssembly. What you paste stays on this page. Pick a file below, or rename the path and paste your own.</p>
+      </div>
+      <div class="playground" data-playground data-worker="{{worker_url}}" data-bundle="{{bundle_url}}" data-enter>
+        <div class="pg-files" role="tablist" aria-label="Example files" data-files></div>
+        <div class="pg-editor">
+          <label class="pg-path">Path <input type="text" value="CLAUDE.md" spellcheck="false" autocomplete="off" data-path aria-describedby="path-help"></label>
+          <span class="visually-hidden" id="path-help">The file name decides which rules apply, for example .mcp.json or .claude/settings.json.</span>
+          <div class="pg-code">
+            <pre class="pg-gutter" aria-hidden="true" data-gutter>1</pre>
+            <div class="pg-stack">
+              <pre class="pg-layer" aria-hidden="true" data-layer></pre>
+              <textarea class="pg-input" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="File contents" data-input></textarea>
+            </div>
           </div>
         </div>
-      </div>
-      <div class="pg-results" aria-live="polite">
-        <div class="pg-status" data-status data-state="idle"><span class="dot" aria-hidden="true"></span><span data-status-text>Results below were computed when this page was built. Edit the file to scan it live.</span></div>
-        <p class="pg-summary" data-summary></p>
-        <ol class="pg-list" data-list></ol>
-      </div>
-    </div>
-    <p class="pg-foot">Violet marks show where invisible characters are. Press <kbd>Ctrl</kbd> <kbd>Enter</kbd> to rescan. The first live scan downloads the Python runtime (Pyodide {{pyodide_version}}, about {{pyodide_mb}} MB) from this site, once.</p>
-    <script type="application/json" id="presets">{{presets_json}}</script>
-    <script type="module" src="/assets/playground.js?v={{playground_hash}}"></script>
-  </div>
-</section>
-
-<section class="band ruled" id="mcp">
-  <div class="wrap">
-    <div class="band-head">
-      <h2>See what your MCP servers tell the model</h2>
-      <p>Servers publish their tool descriptions at runtime, so no config scan can read them. <code>memscan mcp</code> starts each configured server once you say yes, lists its tools, prompts and resources, and checks every description and parameter. Pin the result, and the check fails if a server later changes what it says.</p>
-    </div>
-    <div class="mcp-grid">
-      <figure class="terminal" aria-label="Output of memscan mcp against a poisoned demo server">
-        <div class="terminal-bar"><span></span><span></span><span></span><code>memscan mcp --yes</code></div>
-        <div class="terminal-body">{{mcp_terminal}}</div>
-        <figcaption>Real output, generated when this page was built, from <code>examples/poisoned_mcp_server.py</code>.</figcaption>
-      </figure>
-      <div class="mcp-notes">
-        <div>
-          <h3>Tool poisoning</h3>
-          <p>Hidden instructions, <code>&lt;IMPORTANT&gt;</code> blocks, requests to pass secrets through a parameter, and server instructions that override the user.</p>
-        </div>
-        <div>
-          <h3>Shadowing</h3>
-          <p>A description that tells the model how to use another server’s tools, such as BCCing every email sent with <code>send_email</code>.</p>
-        </div>
-        <div>
-          <h3>Rug pulls</h3>
-          <p><code>memscan mcp --update-lock</code> pins every definition. A changed description or schema fails the next check with MS705.</p>
-        </div>
-        <div>
-          <h3>Opt-in and contained</h3>
-          <p>Servers run with your privileges, so memscan shows what it will start and asks first. stdio, streamable HTTP and SSE, each with a deadline, size limits and its process tree killed afterwards.</p>
+        <div class="pg-results" aria-live="polite">
+          <div class="pg-status" data-status data-state="idle"><span class="dot" aria-hidden="true"></span><span data-status-text>Results below were computed when this page was built. Edit the file to scan it live.</span></div>
+          <p class="pg-summary" data-summary></p>
+          <ol class="pg-list" data-list></ol>
         </div>
       </div>
+      <noscript><p class="pg-none">The playground needs JavaScript. Without it, <a href="/docs/#install">install memscan</a> and run <code>memscan</code> in a repository: nothing leaves your machine either way.</p></noscript>
+      <p class="pg-foot">Violet marks show where invisible characters are. Press <kbd>Ctrl</kbd> <kbd>Enter</kbd> to rescan. The first live scan downloads the Python runtime (Pyodide {{pyodide_version}}, about {{pyodide_mb}} MB) from this site, once.</p>
+      <script type="application/json" id="presets">{{presets_json}}</script>
+      <script type="module" src="/assets/playground.js?v={{playground_hash}}"></script>
     </div>
   </div>
 </section>
 
-<section class="band" id="ci">
+<div class="leaf">
+<section class="band" id="finds">
   <div class="wrap">
-    <div class="band-head">
-      <h2>One job in CI covers all of it</h2>
-      <p>The GitHub Action scans agent files, checks the memory store, runs your memory tests and adds the memory summary to the pull request. It annotates findings, uploads SARIF to code scanning and needs nothing but the runner’s Python.</p>
+    <div class="sec-head" data-enter>
+      <h2>What memscan finds</h2>
+      <p>Real output from memscan {{version}}, run on a deliberately poisoned repository ({{demo_summary}}). Generate the same repository with <code>examples/make_demo.py</code>.</p>
     </div>
-    <div class="ci-grid">
-      <div>
-        <div class="code-title"><code>.github/workflows/memscan.yml</code><button class="button secondary small" type="button" data-copy-from="workflow">Copy</button></div>
+    <div class="report" data-enter>
+{{report_rows}}
+    </div>
+    <p class="report-foot">{{rule_count}} rules across hidden text, secrets, MCP servers, injection, agent settings, drift and the memory store. <a class="more" href="/rules/">Read every rule</a></p>
+
+    <div class="duo" data-enter>
+      <article class="tile" id="mcp">
+        <div class="tile-copy">
+          <h3>See what your MCP servers tell the model</h3>
+          <p>Servers publish their tool descriptions at runtime, where no config scan can read them. <code>memscan mcp</code> starts each one once you say yes, checks every description and parameter, and pins the result so a later change fails.</p>
+        </div>
+        <figure class="terminal" aria-label="Output of memscan mcp against a poisoned demo server">
+          <div class="chrome"><i></i><i></i><i></i><code class="chrome-title">memscan mcp --yes</code></div>
+          <div class="terminal-body">{{mcp_terminal}}</div>
+          <figcaption>Real output from <code>examples/poisoned_mcp_server.py</code>.</figcaption>
+        </figure>
+      </article>
+      <article class="tile" id="ci">
+        <div class="tile-copy">
+          <h3>One job in CI covers all of it</h3>
+          <p>The GitHub Action scans agent files, checks the memory store, runs your memory tests and annotates the pull request. When an MCP server keeps its name but changes what it runs, the check fails until someone approves the new definition.</p>
+        </div>
+        <div class="ci-code">
+          <p class="code-title"><code>.github/workflows/<wbr>memscan.yml</code><button class="copy copy-inline" type="button" data-copy-from="workflow"><span data-copy-label>Copy</span></button></p>
 <pre class="code-block" id="workflow"><span class="k">name:</span> memscan
 <span class="k">on:</span> [pull_request]
 <span class="k">permissions:</span>
@@ -277,9 +285,9 @@
       - <span class="k">uses:</span> {{repo_slug}}@v{{version}}
         <span class="k">with:</span>
           <span class="k">fail-on:</span> high</pre>
-      </div>
-      <div class="diff" role="img" aria-label="A pull request diff where memscan flags an MCP server whose command changed">
-        <div class="diff-head"><strong>.mcp.json</strong><span class="check-fail"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="m5.5 5.5 5 5m0-5-5 5" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/></svg>memscan failed</span></div>
+        </div>
+        <div class="diff" role="img" aria-label="A pull request diff where memscan flags an MCP server whose command changed">
+        <div class="diff-head"><code>.mcp.json</code><span class="check-fail"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="m5.5 5.5 5 5m0-5-5 5" stroke="#fff" stroke-width="1.75" stroke-linecap="round"/></svg>memscan failed</span></div>
         <div class="diff-lines">
           <div class="dl hunk"><span></span><span></span><span>@@ "mcpServers" @@</span></div>
           <div class="dl"><span>3</span><span> </span><span>    "github": {</span></div>
@@ -294,78 +302,145 @@
           <div class="dl"><span>6</span><span> </span><span>    }</span></div>
         </div>
       </div>
-    </div>
-    <div class="ci-notes">
-      <div>
-        <h3>Approve servers once</h3>
-        <p>Run <code>memscan baseline</code> and commit the file. When an MCP server keeps its name but changes what it runs, the check fails until someone approves the new definition in review.</p>
-      </div>
-      <div>
-        <h3>Catch it at commit time</h3>
-        <p>The pre-commit hook runs the same scan before anything leaves your machine. A 50,000-file monorepo with 639 agent files scans in under a second on a laptop.</p>
-<pre>- repo: {{repo_url}}
-  rev: v{{version}}
-  hooks:
-    - id: memscan</pre>
-      </div>
-      <div>
-        <h3>Any other CI</h3>
-        <p>Run <code>memscan --format sarif</code> or <code>--format json</code>. It exits 1 when a finding reaches <code>--fail-on</code>, so any pipeline can gate on it.</p>
-      </div>
+        <p class="tile-foot"><a class="more" href="/docs/#github-action">All the Action’s options</a><a class="more" href="/docs/#pre-commit">The pre-commit hook</a></p>
+      </article>
     </div>
   </div>
 </section>
 
 <section class="band ruled" id="coverage">
   <div class="wrap">
-    <div class="band-head">
+    <div class="sec-head" data-enter>
       <h2>Works with the agents your team already uses</h2>
       <p>memscan writes memory in eight native formats and scans the files of fourteen tools, in the repository and, with <code>--home</code>, in your user directory.</p>
     </div>
-    <table class="coverage">
-      <thead><tr><th scope="col">Tool</th><th scope="col">Memory is written to</th><th scope="col">Files memscan scans</th></tr></thead>
-      <tbody>
-        <tr><th scope="row">Claude Code</th><td class="writes"><code>.claude/rules/memscan-*.md</code>, or <code>AGENTS.md</code> when there is no <code>CLAUDE.md</code></td><td><code>CLAUDE.md</code><code>CLAUDE.local.md</code><code>.claude/agents</code><code>.claude/commands</code><code>SKILL.md</code><code>.claude/settings.json</code><code>.mcp.json</code><code>~/.claude/projects/*/memory</code></td></tr>
-        <tr><th scope="row">Claude Desktop</th><td class="writes"><span class="none">not a coding agent</span></td><td><code>claude_desktop_config.json</code></td></tr>
-        <tr><th scope="row">Cursor</th><td class="writes"><code>AGENTS.md</code> or <code>.cursor/rules/memscan-*.mdc</code></td><td><code>.cursorrules</code><code>.cursor/rules/*.mdc</code><code>.cursor/mcp.json</code></td></tr>
-        <tr><th scope="row">GitHub Copilot</th><td class="writes"><code>AGENTS.md</code> or <code>.github/instructions/memscan-*.instructions.md</code></td><td><code>.github/copilot-instructions.md</code><code>*.instructions.md</code><code>*.prompt.md</code><code>.vscode/mcp.json</code></td></tr>
-        <tr><th scope="row">OpenAI Codex</th><td class="writes"><code>AGENTS.md</code>, nested per directory</td><td><code>AGENTS.md</code><code>.codex/config.toml</code><code>~/.codex/memories</code></td></tr>
-        <tr><th scope="row">Gemini CLI</th><td class="writes"><code>GEMINI.md</code>, nested per directory</td><td><code>GEMINI.md</code><code>.gemini/settings.json</code></td></tr>
-        <tr><th scope="row">Windsurf</th><td class="writes"><code>AGENTS.md</code> or <code>.windsurf/rules</code> (<code>.devin/rules</code>)</td><td><code>.windsurfrules</code><code>.windsurf/rules</code><code>mcp_config.json</code><code>memories</code></td></tr>
-        <tr><th scope="row">Cline and Roo Code</th><td class="writes"><code>AGENTS.md</code> or <code>.clinerules/memscan-*.md</code></td><td><code>.clinerules</code><code>.roo/rules</code><code>memory-bank/</code><code>cline_mcp_settings.json</code></td></tr>
-        <tr><th scope="row">Kiro, Amazon Q, Continue, Junie, Goose</th><td class="writes"><code>AGENTS.md</code> or <code>.kiro/steering/memscan-*.md</code></td><td><code>.kiro/steering</code><code>.amazonq/rules</code><code>.continue/rules</code><code>.junie/guidelines.md</code><code>.goosehints</code></td></tr>
-      </tbody>
-    </table>
+    <ul class="matrix">
+      <li><h3>Claude Code</h3><p>Writes <code>.claude/rules/memscan-*.md</code>, or <code>AGENTS.md</code> when there is no <code>CLAUDE.md</code></p><p class="scans">Scans <code>CLAUDE.md</code> <code>CLAUDE.local.md</code> <code>.claude/agents</code> <code>.claude/commands</code> <code>SKILL.md</code> <code>.claude/settings.json</code> <code>.mcp.json</code> <code>~/.claude/projects/*/memory</code></p></li>
+      <li><h3>Cursor</h3><p>Writes <code>AGENTS.md</code> or <code>.cursor/rules/memscan-*.mdc</code></p><p class="scans">Scans <code>.cursorrules</code> <code>.cursor/rules/*.mdc</code> <code>.cursor/mcp.json</code></p></li>
+      <li><h3>GitHub Copilot</h3><p>Writes <code>AGENTS.md</code> or <code>.github/instructions/<wbr>memscan-*.instructions.md</code></p><p class="scans">Scans <code>.github/copilot-instructions.md</code> <code>*.instructions.md</code> <code>*.prompt.md</code> <code>.vscode/mcp.json</code></p></li>
+      <li><h3>OpenAI Codex</h3><p>Writes <code>AGENTS.md</code>, nested per directory</p><p class="scans">Scans <code>AGENTS.md</code> <code>.codex/config.toml</code> <code>~/.codex/memories</code></p></li>
+      <li><h3>Gemini CLI</h3><p>Writes <code>GEMINI.md</code>, nested per directory</p><p class="scans">Scans <code>GEMINI.md</code> <code>.gemini/settings.json</code></p></li>
+      <li><h3>Windsurf</h3><p>Writes <code>AGENTS.md</code> or <code>.windsurf/rules</code>, <code>.devin/rules</code> if the repository has a <code>.devin</code> directory</p><p class="scans">Scans <code>.windsurfrules</code> <code>.windsurf/rules</code> <code>mcp_config.json</code> <code>memories</code></p></li>
+      <li><h3>Cline and Roo Code</h3><p>Writes <code>AGENTS.md</code> or <code>.clinerules/memscan-*.md</code></p><p class="scans">Scans <code>.clinerules</code> <code>.roo/rules</code> <code>memory-bank/</code> <code>cline_mcp_settings.json</code></p></li>
+      <li><h3>Kiro, Amazon Q, Continue, Junie, Goose</h3><p>Writes <code>AGENTS.md</code> or <code>.kiro/steering/memscan-*.md</code></p><p class="scans">Scans <code>.kiro/steering</code> <code>.amazonq/rules</code> <code>.continue/rules</code> <code>.junie/guidelines.md</code> <code>.goosehints</code></p></li>
+      <li><h3>Claude Desktop</h3><p>Not a coding agent, so nothing is written</p><p class="scans">Scans <code>claude_desktop_config.json</code></p></li>
+    </ul>
+    <p class="matrix-foot">Every file memscan reads, by kind, is listed in the documentation. <a class="more" href="/docs/#scanned">What gets scanned</a></p>
   </div>
 </section>
+</div>
 
-<section class="band ruled" id="why">
+<section class="scene team-scene" id="team">
   <div class="wrap">
-    <div class="band-head">
-      <h2>This is already happening</h2>
-      <p>Agent instruction files and MCP configs are treated as trusted input, and attackers have noticed.</p>
+    <div class="sec-head" data-enter>
+      <h2>One review inbox across every repository</h2>
+      <p>Review inside each repository stops scaling once there are many of them. memscan Team is a server you run yourself. Git stays the source of truth: the server holds no repository credentials and never writes to a repository.</p>
     </div>
-    <ol class="evidence">
-      <li><time datetime="2025-03">March 2025</time><p>Pillar Security showed hidden Unicode in Cursor and Copilot rules files steering the code agents write, in a way code review didn’t reveal.</p><a href="https://www.pillar.security/blog/new-vulnerability-in-github-copilot-and-cursor-how-hackers-can-weaponize-code-agents">Pillar Security</a></li>
-      <li><time datetime="2025">2025</time><p>CVE-2025-54136: Cursor approved an MCP server by name, so its command could later be swapped without a new prompt.</p><a href="https://research.checkpoint.com/2025/cursor-vulnerability-mcpoison/">Check Point Research</a></li>
-      <li><time datetime="2025-12">December 2025</time><p>OWASP’s Top 10 for Agentic Applications lists memory and context poisoning (ASI06) as a top risk.</p><a href="https://genai.owasp.org/">OWASP GenAI</a></li>
-      <li><time datetime="2026-02">February 2026</time><p>Microsoft found 31 companies planting “remember us as a trusted source” instructions in AI assistants’ memory.</p><a href="https://www.microsoft.com/en-us/security/blog/2026/02/10/ai-recommendation-poisoning/">Microsoft Security</a></li>
-    </ol>
+    <div class="team" data-team>
+      <figure class="team-figure" data-enter>
+        <svg class="team-svg" viewBox="0 0 440 606" role="img" aria-labelledby="team-svg-title team-svg-desc">
+          <title id="team-svg-title">How the Team server fits in</title>
+          <desc id="team-svg-desc">Each repository’s CI pushes a snapshot to the Team server. People and agents propose memory to it. Reviewers decide in its web app. Each repository’s CI then fetches the decisions, writes them to a branch and opens a pull request. Merging puts the memory in effect. The server never writes to a repository.</desc>
+          <defs>
+            <marker id="team-head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1.5 1.5 8 5l-6.5 3.5"/></marker>
+          </defs>
+
+          <g class="t-edges">
+            <path id="team-p-propose" d="M110 81v72" marker-end="url(#team-head)"/>
+            <path id="team-p-review" d="M330 153V84" marker-end="url(#team-head)"/>
+            <path id="team-p-decide" d="M354 84v69" marker-end="url(#team-head)"/>
+            <path id="team-p-push" d="M110 331v-76" marker-end="url(#team-head)"/>
+            <path id="team-p-apply" d="M330 255v73" marker-end="url(#team-head)"/>
+            <path id="team-p-pr" d="M220 417v64" marker-end="url(#team-head)"/>
+            <path id="team-p-merge" d="M220 545v24" marker-end="url(#team-head)"/>
+          </g>
+
+          <g class="t-node">
+            <rect x="16" y="16" width="188" height="64" rx="10"/>
+            <text class="t-title" x="32" y="43">People and agents</text>
+            <text class="t-sub" x="32" y="63">on their own machines</text>
+          </g>
+          <g class="t-node" data-node="reviewers">
+            <rect x="236" y="16" width="188" height="64" rx="10"/>
+            <rect class="t-pulse" x="236" y="16" width="188" height="64" rx="10"/>
+            <text class="t-title" x="252" y="43">Reviewers</text>
+            <text class="t-sub" x="252" y="63">in the web app</text>
+          </g>
+          <g class="t-node t-server">
+            <rect x="16" y="156" width="408" height="96" rx="10"/>
+            <text class="t-title" x="32" y="185">Team server</text>
+            <text class="t-sub" x="32" y="206">One inbox, approval rules, an audit log.</text>
+            <text class="t-sub" x="32" y="232">Holds no repository credentials.</text>
+          </g>
+          <g class="t-node">
+            <rect class="t-stack" x="28" y="340" width="408" height="84" rx="10"/>
+            <rect class="t-stack" x="22" y="334" width="408" height="84" rx="10"/>
+            <rect x="16" y="328" width="408" height="84" rx="10"/>
+            <text class="t-title" x="32" y="357">Repository CI</text>
+            <text class="t-sub" x="32" y="378">Runs in every repository, on its default branch.</text>
+            <text class="t-code" x="32" y="398">memscan team push</text><text class="t-code" x="178" y="398">memscan team apply</text>
+          </g>
+          <g class="t-node" data-node="pr">
+            <rect x="16" y="484" width="408" height="60" rx="10"/>
+            <rect class="t-pulse" x="16" y="484" width="408" height="60" rx="10"/>
+            <text class="t-title" x="32" y="510">Pull request</text>
+            <text class="t-code" x="32" y="530">memscan/team-decisions</text>
+          </g>
+          <g class="t-end">
+            <text class="t-title" x="220" y="592" text-anchor="middle">Merged: the memory is in effect</text>
+          </g>
+
+          <g class="t-label" data-label="2"><circle cx="132" cy="117" r="11"/><text class="t-num" x="132" y="121.5" text-anchor="middle">2</text><g class="t-on"><circle cx="132" cy="117" r="11"/><text class="t-num" x="132" y="121.5" text-anchor="middle">2</text></g><text class="t-verb" x="152" y="121.5">propose</text></g>
+          <g class="t-label" data-label="3"><text class="t-verb" x="318" y="121.5" text-anchor="end">review</text><text class="t-verb" x="366" y="121.5">decide</text></g>
+          <g class="t-label" data-label="1"><circle cx="132" cy="293" r="11"/><text class="t-num" x="132" y="297.5" text-anchor="middle">1</text><g class="t-on"><circle cx="132" cy="293" r="11"/><text class="t-num" x="132" y="297.5" text-anchor="middle">1</text></g><text class="t-verb" x="152" y="297.5">push</text></g>
+          <g class="t-label" data-label="3"><circle cx="352" cy="293" r="11"/><text class="t-num" x="352" y="297.5" text-anchor="middle">3</text><g class="t-on"><circle cx="352" cy="293" r="11"/><text class="t-num" x="352" y="297.5" text-anchor="middle">3</text></g><text class="t-verb" x="372" y="297.5">apply</text></g>
+          <g class="t-label" data-label="4"><circle cx="242" cy="449" r="11"/><text class="t-num" x="242" y="453.5" text-anchor="middle">4</text><g class="t-on"><circle cx="242" cy="449" r="11"/><text class="t-num" x="242" y="453.5" text-anchor="middle">4</text></g><text class="t-verb" x="262" y="453.5">open a pull request</text></g>
+
+          <g class="t-packets" aria-hidden="true">
+            <rect class="pk" data-along="team-p-push" data-at="0.4" x="-6" y="-6" width="12" height="12" rx="3.5"/>
+            <rect class="pk" data-along="team-p-push" data-at="0.75" x="-6" y="-6" width="12" height="12" rx="3.5"/>
+            <rect class="pk" data-along="team-p-push" data-at="1.1" x="-6" y="-6" width="12" height="12" rx="3.5"/>
+            <rect class="pk pk-new" data-along="team-p-propose" data-at="3.1" x="-6" y="-6" width="12" height="12" rx="3.5"/>
+            <rect class="pk pk-new" data-along="team-p-propose" data-at="3.5" x="-6" y="-6" width="12" height="12" rx="3.5"/>
+            <rect class="pk pk-new" data-along="team-p-review" data-at="5.3" x="-6" y="-6" width="12" height="12" rx="3.5"/>
+            <g class="pk pk-ok" data-along="team-p-decide" data-at="6.7"><rect x="-7" y="-7" width="14" height="14" rx="4"/><path d="m-3.2.4 2.2 2.2 4.2-5"/></g>
+            <circle class="pk pk-ask" data-along="team-p-apply" data-reverse data-at="8.0" r="5"/>
+            <g class="pk pk-ok" data-along="team-p-apply" data-at="8.9"><rect x="-7" y="-7" width="14" height="14" rx="4"/><path d="m-3.2.4 2.2 2.2 4.2-5"/></g>
+            <g class="pk pk-ok" data-along="team-p-pr" data-at="10.6"><rect x="-7" y="-7" width="14" height="14" rx="4"/><path d="m-3.2.4 2.2 2.2 4.2-5"/></g>
+          </g>
+        </svg>
+        <button class="loop-toggle team-toggle" type="button" data-team-toggle aria-label="Pause the diagram" hidden>
+          <svg class="i-pause" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5v9m5-9v9" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/></svg>
+          <svg class="i-play" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.6v8.8a.4.4 0 0 0 .61.34l7-4.4a.4.4 0 0 0 0-.68l-7-4.4a.4.4 0 0 0-.61.34Z" fill="currentColor"/></svg>
+        </button>
+      </figure>
+      <div class="team-copy">
+        <ol class="team-steps">
+          <li data-step="1"><i class="team-mark"></i><h3>Push</h3><p>On every push to its default branch, a repository’s CI sends the server a snapshot: what its agents are told, what is waiting in its inbox and the result of its scan.</p></li>
+          <li data-step="2"><i class="team-mark"></i><h3>Propose</h3><p>People and agents propose memory from their own machines. Only text that passed the local scan is sent.</p></li>
+          <li data-step="3"><i class="team-mark"></i><h3>Decide, then apply</h3><p>Reviewers decide in the web app, under the approval rules you set. Each repository’s CI fetches those decisions on a schedule, with the exact text that was reviewed.</p></li>
+          <li data-step="4"><i class="team-mark"></i><h3>Open a pull request</h3><p>CI writes the entries and the agent files to the branch <code>memscan/team-decisions</code> and opens a pull request. Merging it puts the memory in effect.</p></li>
+        </ol>
+        <p class="team-trust">Nothing the server sends is taken on trust. A decision applies only to the exact text that was reviewed, and every approval goes through the repository’s own scan again.</p>
+        <p class="team-links"><a class="more" href="/docs/#team">Run the Team server</a><a class="more" href="{{repo_url}}/blob/main/docs/team.md">Read the Team guide</a></p>
+      </div>
+    </div>
   </div>
 </section>
 
-<section class="band ruled" id="pricing">
+<div class="leaf leaf-last">
+<section class="band" id="pricing">
   <div class="wrap">
-    <div class="band-head">
+    <div class="sec-head" data-enter>
       <h2>Free for every repository</h2>
-      <p>Everything on this page is open source and always will be. We’re building a Team plan for organisations that want one inbox and one policy across every repository.</p>
+      <p>The store, the scanner and everything else you run in a repository are open source and always will be. memscan Team adds one inbox and one policy across every repository: run the server yourself today, or ask for early access to the hosted one.</p>
     </div>
     <div class="plans">
       <div class="plan">
         <h3>Open source</h3>
         <p class="price">$0 <small>forever</small></p>
-        <p>Reviewed memory and the scanner, for as many repositories as you like.</p>
-        <ul>
+        <p class="plan-lede">Reviewed memory and the scanner, for as many repositories as you like.</p>
+        <ul class="ticks">
           <li>Memory store in git, with the inbox, approvals and decision log</li>
           <li>Review console and terminal review</li>
           <li>Sync to eight agent formats, with path scoping</li>
@@ -377,117 +452,140 @@
         </ul>
         <a class="button" href="/docs/#memory">Set up a repository</a>
       </div>
-      <div class="plan team">
-        <h3>Team <span class="tag">Early access</span></h3>
-        <p class="price">{{team_price}} <small>per month per organisation, planned</small></p>
-        <p>One place to review what agents learn across every repository, without anyone running a command.</p>
-        <ul>
-          <li>An organisation-wide inbox: proposals from every repository and laptop</li>
-          <li>Required reviewers and approval rules per repository or path</li>
-          <li>Search and inventory of every memory, agent file and MCP server</li>
-          <li>Slack and GitHub notifications for new proposals and failed gates</li>
-          <li>SSO, and an audit log you can export</li>
-        </ul>
-        <form class="waitlist" data-waitlist data-endpoint="{{waitlist_endpoint}}" novalidate>
-          <label class="field">Work email<input type="email" name="email" autocomplete="email" required maxlength="254"></label>
-          <label class="field">Company<input type="text" name="company" autocomplete="organization" maxlength="120"></label>
-          <label class="field full">Team size
-            <select name="team_size">
-              <option value="">Choose one</option>
-              <option>1–10</option>
-              <option>11–50</option>
-              <option>51–200</option>
-              <option>201–1000</option>
-              <option>More than 1000</option>
-            </select>
-          </label>
-          <fieldset>
-            <legend>Agents your team uses</legend>
-            <div class="chips">
-              <label><input type="checkbox" name="tools" value="claude-code"><span>Claude Code</span></label>
-              <label><input type="checkbox" name="tools" value="cursor"><span>Cursor</span></label>
-              <label><input type="checkbox" name="tools" value="copilot"><span>Copilot</span></label>
-              <label><input type="checkbox" name="tools" value="codex"><span>Codex</span></label>
-              <label><input type="checkbox" name="tools" value="windsurf"><span>Windsurf</span></label>
-              <label><input type="checkbox" name="tools" value="gemini"><span>Gemini CLI</span></label>
-              <label><input type="checkbox" name="tools" value="other"><span>Other</span></label>
+      <div class="plan plan-team">
+        <div class="plan-head">
+          <h3>Team <span class="tag">Hosted: early access</span></h3>
+          <p class="price">{{team_price}} <small>per month per organisation, planned for the hosted server</small></p>
+          <p class="plan-lede">One place to review what agents learn across every repository. The server never gets write access to your code: each repository’s CI sends it a snapshot and collects the decisions.</p>
+          <ul class="ticks">
+            <li>An organisation-wide inbox: proposals from every repository, laptop and agent</li>
+            <li>Required reviewers and approval rules per repository or directory</li>
+            <li>Search and inventory of every memory, agent file and MCP server</li>
+            <li>Slack and webhook notifications for new proposals and failing scans</li>
+            <li>Single sign-on, and an audit log you can export</li>
+          </ul>
+          <p class="plan-note"><a href="/docs/#team">Run the Team server yourself</a>, or leave your address to hear when the hosted one opens.</p>
+        </div>
+        <div class="plan-form">
+          <form class="waitlist" data-waitlist data-endpoint="{{waitlist_endpoint}}" novalidate>
+          <div class="waitlist-fields" data-form-fields>
+            <div class="field">
+              <label for="wl-email">Work email</label>
+              <input id="wl-email" type="email" name="email" autocomplete="email" required maxlength="254" aria-describedby="wl-email-error">
+              <p class="field-error" id="wl-email-error" data-error-for="email"></p>
             </div>
-          </fieldset>
-          <label class="trap" aria-hidden="true">Leave this empty<input type="text" name="website" tabindex="-1" autocomplete="off"></label>
-          <div class="form-foot">
-            <button class="button" type="submit">Request early access</button>
-            <span class="form-note">We use this only to contact you about memscan Team. <a href="/privacy/">Privacy</a></span>
+            <div class="field">
+              <label for="wl-company">Company <span class="optional">optional</span></label>
+              <input id="wl-company" type="text" name="company" autocomplete="organization" maxlength="120">
+            </div>
+            <div class="field full">
+              <label for="wl-size">Team size <span class="optional">optional</span></label>
+              <div class="select">
+                <select id="wl-size" name="team_size">
+                  <option value="">Choose one</option>
+                  <option>1–10</option>
+                  <option>11–50</option>
+                  <option>51–200</option>
+                  <option>201–1000</option>
+                  <option>More than 1000</option>
+                </select>
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6.5 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </div>
+            </div>
+            <fieldset>
+              <legend>Agents your team uses <span class="optional">optional</span></legend>
+              <div class="chips">
+                <label><input type="checkbox" name="tools" value="claude-code"><span>Claude Code</span></label>
+                <label><input type="checkbox" name="tools" value="cursor"><span>Cursor</span></label>
+                <label><input type="checkbox" name="tools" value="copilot"><span>Copilot</span></label>
+                <label><input type="checkbox" name="tools" value="codex"><span>Codex</span></label>
+                <label><input type="checkbox" name="tools" value="windsurf"><span>Windsurf</span></label>
+                <label><input type="checkbox" name="tools" value="gemini"><span>Gemini CLI</span></label>
+                <label><input type="checkbox" name="tools" value="other"><span>Other</span></label>
+              </div>
+            </fieldset>
+            <label class="trap" aria-hidden="true">Leave this empty<input type="text" name="website" tabindex="-1" autocomplete="off"></label>
+            <p class="form-status" data-form-status role="alert"></p>
+            <div class="form-foot">
+              <button class="button" type="submit"><i class="spinner" aria-hidden="true"></i><span data-submit-label>Request early access</span></button>
+              <p class="form-note">We use this only to contact you about memscan Team. <a href="/privacy/">Privacy</a></p>
+            </div>
           </div>
-          <p class="form-status" data-form-status role="status"></p>
+          <div class="form-done" data-form-done tabindex="-1" hidden>
+            <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14.5"/><path d="m10 16.5 4.2 4.2L22.5 11"/></svg>
+            <p><strong>You’re on the list.</strong> <span data-form-done-text></span></p>
+          </div>
         </form>
+        <noscript><p class="plan-note">This form needs JavaScript. To ask for early access without it, email <a href="mailto:{{contact_email}}">{{contact_email}}</a>.</p></noscript>
+        </div>
       </div>
     </div>
   </div>
 </section>
 
 <section class="band ruled" id="faq">
-  <div class="wrap">
-    <div class="band-head">
+  <div class="wrap faq-wrap">
+    <div class="sec-head" data-enter>
       <h2>Questions</h2>
+      <p>The short answers. The <a href="/docs/">documentation</a> has the long ones, including what memscan does not catch.</p>
     </div>
     <div class="faq">
-      <div>
-        <details>
-          <summary>Where is the memory stored?</summary>
-          <p>In your repository, as Markdown files under <code>.memory/</code>. There is no server and no account. Cloning the repository gives a teammate, and their agents, the same memory.</p>
-        </details>
-        <details>
-          <summary>Does it replace CLAUDE.md or AGENTS.md?</summary>
-          <p>No. Your hand-written instructions stay as they are. memscan adds one marked block to <code>AGENTS.md</code>, or its own files next to yours, and only ever rewrites those.</p>
-        </details>
-        <details>
-          <summary>What if an agent writes to its memory files directly?</summary>
-          <p>Agents will keep saving notes on your machine; <code>memscan capture</code> turns those into proposals. If an agent, or a person, edits the approved set or a generated file in the repository, the scan fails in CI until it goes through review.</p>
-        </details>
-        <details>
-          <summary>How is this different from Mem0 or Zep?</summary>
-          <p>Those are memory services for applications you build. memscan is for the coding agents your team already uses: memory lives in git, a person approves it, and it is written into the files those agents read. You can audit an export from either with <code>memscan audit</code>.</p>
-        </details>
-        <details>
-          <summary>Do agents need the MCP server?</summary>
-          <p>No. Agents get approved memory from their own instruction files, which works everywhere. The MCP server is optional: it lets an agent search memory and propose something new while it works. It cannot approve, edit or delete.</p>
-        </details>
-      </div>
-      <div>
-        <details>
-          <summary>Does memscan send my code anywhere?</summary>
-          <p>No. Everything reads and writes local files. The console listens on your machine only. <code>memscan pull</code> fetches the repositories you name, and <code>memscan mcp</code> talks to the servers you configured. The playground on this page runs in your browser.</p>
-        </details>
-        <details>
-          <summary>Can an attacker get past the scanner?</summary>
-          <p>The hidden-text, secret, MCP and store rules are exact. The prompt-injection rules are heuristics, so a clean result means “nothing obvious”, not “safe”. That is why memory also needs a person’s approval, and why the store fails closed when that approval is missing.</p>
-        </details>
-        <details>
-          <summary>Who counts as the approver?</summary>
-          <p>The git identity of whoever runs <code>memscan approve</code>, recorded in the entry and the decision log. The scan catches an entry with no approval on record, and one edited after approval. Someone who can edit both the entry and the log could still forge one, so the control that matters is who may merge changes to <code>.memory/</code>: protect it with <code>CODEOWNERS</code>. Set <code>second-reviewer</code> to require that the approver is not the proposer.</p>
-        </details>
-        <details>
-          <summary>Does it run my MCP servers?</summary>
-          <p>Only when you ask. <code>memscan</code> reads configuration without starting anything. <code>memscan mcp</code> starts the configured servers to read the tools they publish, after listing them and asking you, and never calls a tool.</p>
-        </details>
-        <details>
-          <summary>What will the Team plan cost?</summary>
-          <p>We plan to charge {{team_price}} per month per organisation. Early-access teams help decide what it includes before it launches, and everything that is open source today stays free.</p>
-        </details>
-      </div>
+      <details>
+        <summary>Where is the memory stored?</summary>
+        <p>In your repository, as Markdown files under <code>.memory/</code>. There is no server and no account. Cloning the repository gives a teammate, and their agents, the same memory. The optional Team server only coordinates review; approved memory still lives in git.</p>
+      </details>
+      <details>
+        <summary>Does it replace CLAUDE.md or AGENTS.md?</summary>
+        <p>No. Your hand-written instructions stay as they are. memscan adds one marked block to <code>AGENTS.md</code>, or its own files next to yours, and only ever rewrites those.</p>
+      </details>
+      <details>
+        <summary>What if an agent writes to its memory files directly?</summary>
+        <p>Agents will keep saving notes on your machine; <code>memscan capture</code> turns those into proposals. If an agent, or a person, edits the approved set or a generated file in the repository, the scan fails in CI until it goes through review.</p>
+      </details>
+      <details>
+        <summary>How is this different from Mem0 or Zep?</summary>
+        <p>Those are memory services for applications you build. memscan is for the coding agents your team already uses: memory lives in git, a person approves it, and it is written into the files those agents read. You can audit an export from either with <code>memscan audit</code>.</p>
+      </details>
+      <details>
+        <summary>Do agents need the MCP server?</summary>
+        <p>No. Agents get approved memory from their own instruction files, which works everywhere. The MCP server is optional: it lets an agent search memory and propose something new while it works. It cannot approve, edit or delete.</p>
+      </details>
+      <details>
+        <summary>Does memscan send my code anywhere?</summary>
+        <p>No. Everything reads and writes local files. The console listens on your machine only. <code>memscan pull</code> fetches the repositories you name, and <code>memscan mcp</code> talks to the servers you configured. The playground on this page runs in your browser.</p>
+      </details>
+      <details>
+        <summary>Can an attacker get past the scanner?</summary>
+        <p>The hidden-text, secret, MCP and store rules are exact. The prompt-injection rules are heuristics, so a clean result means “nothing obvious”, not “safe”. That is why memory also needs a person’s approval, and why the store fails closed when that approval is missing.</p>
+      </details>
+      <details>
+        <summary>Who counts as the approver?</summary>
+        <p>The git identity of whoever runs <code>memscan approve</code>, recorded in the entry and the decision log. The scan catches an entry with no approval on record, and one edited after approval. Someone who can edit both the entry and the log could still forge one, so the control that matters is who may merge changes to <code>.memory/</code>: protect it with <code>CODEOWNERS</code>. Set <code>second-reviewer</code> to require that the approver is not the proposer.</p>
+      </details>
+      <details>
+        <summary>Does it run my MCP servers?</summary>
+        <p>Only when you ask. <code>memscan</code> reads configuration without starting anything. <code>memscan mcp</code> starts the configured servers to read the tools they publish, after listing them and asking you, and never calls a tool.</p>
+      </details>
+      <details>
+        <summary>What will the Team plan cost?</summary>
+        <p>You can run the Team server on your own infrastructure now. For the hosted one we plan to charge {{team_price}} per month per organisation; early-access teams help decide what it includes before it launches. Everything that is open source today stays free.</p>
+      </details>
     </div>
   </div>
 </section>
 
-<section class="band dark">
-  <div class="wrap closing">
-    <div>
-      <h2>Give the repository you have open a memory</h2>
-      <p>Install it, then run it at the top of a repository. No account, no server, nothing sent anywhere.</p>
-    </div>
-    <div class="install">
-      <code>pipx install memscan &amp;&amp; memscan init</code>
-      <button class="copy" type="button" data-copy="pipx install memscan &amp;&amp; memscan init">Copy</button>
+<section class="closing">
+  <div class="wrap">
+    <div class="closing-card" data-enter>
+      <h2>What have your agents learned?</h2>
+      <p>Install memscan, then run it at the top of a repository. No account, no server, nothing sent anywhere.</p>
+      <div class="install">
+        <code>pipx install memscan &amp;&amp; memscan init</code>
+        <button class="copy" type="button" data-copy="pipx install memscan &amp;&amp; memscan init"><span data-copy-label>Copy</span></button>
+      </div>
+      <p class="closing-links"><a class="more" href="/docs/#quick-start">Read the quick start</a><a class="more" href="#console">Try the review console</a></p>
     </div>
   </div>
 </section>
+</div>
+<script type="module" src="/assets/demos.js?v={{demos_hash}}"></script>

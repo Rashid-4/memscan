@@ -9,9 +9,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+# The package under src/ and the Team server under team/ are imported straight from the checkout.
 SRC = Path(__file__).resolve().parents[1] / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+for _path in (str(SRC.parent / "team"), str(SRC)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 from memscan.cli import main
 from memscan.discovery import discover

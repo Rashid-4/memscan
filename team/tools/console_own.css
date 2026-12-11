@@ -1,0 +1,433 @@
+/* ---------- 10. Console: the foot of the rail ---------- */
+
+/* Whether the agents' files say what the store says. When they do not, this is the button that makes them. */
+.sync {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0 8px;
+  color: var(--graphite);
+  font-size: var(--t-12);
+  line-height: 1.35;
+  text-align: left;
+}
+
+.sync .status {
+  font-weight: 400;
+  white-space: normal;
+}
+
+.sync.warn {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  margin: 0;
+  padding: 9px 10px;
+  border: 1px solid var(--caution-line);
+  border-radius: 8px;
+  background: var(--caution-tint);
+  color: var(--ink);
+}
+
+.sync.warn .icon {
+  margin-top: 0.5px;
+  color: var(--caution);
+}
+
+.sync.warn span {
+  flex: 1;
+  min-width: 0;
+}
+
+.sync.warn b {
+  flex-basis: 100%;
+  padding-left: 24px;
+  color: var(--caution);
+  font-weight: 650;
+}
+
+.sync.act {
+  transition: border-color 0.12s;
+}
+
+.sync.act:hover {
+  border-color: var(--caution);
+}
+
+.sync.act[disabled] {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.rail-note {
+  margin: 0 8px;
+  color: var(--graphite);
+  font-size: var(--t-12);
+  line-height: 1.4;
+}
+
+.user {
+  padding-right: 8px;
+}
+
+.queue-note {
+  margin-top: -8px;
+  color: var(--graphite);
+  font-size: var(--t-12);
+}
+
+/* ---------- 11. Console: on the sheet ---------- */
+
+.facts > h2.span {
+  grid-column: 1 / -1;
+  margin-bottom: 2px;
+}
+
+.finding .quote {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--paper);
+}
+
+/* Something to run in a terminal: an ink surface, as the terminal is on the site. */
+.cmd {
+  max-width: 100%;
+  margin: 4px 0 0;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--ink);
+  color: #fff;
+  font-size: var(--t-12);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  user-select: all;
+  white-space: pre-wrap;
+}
+
+.page > .empty {
+  min-height: 0;
+  margin: 12vh auto 0;
+}
+
+/* ---------- 12. Console: agents, health, history ---------- */
+
+.agent-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px 24px;
+  padding: 14px 16px;
+}
+
+.agent-head > div:first-child {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.agent-head h2 {
+  font-size: var(--t-14);
+  font-weight: 650;
+}
+
+.agent-head p {
+  max-width: 56ch;
+  color: var(--graphite);
+  font-size: var(--t-13);
+}
+
+.budget {
+  display: grid;
+  gap: 8px;
+  justify-items: end;
+  padding-top: 1px;
+  color: var(--graphite);
+  font-size: var(--t-12);
+  font-variant-numeric: tabular-nums;
+}
+
+.budget b {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.meter {
+  display: block;
+  width: 100%;
+  min-width: 180px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--well);
+}
+
+.meter i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--ink);
+  transform: scaleX(0);
+  transform-origin: 0 50%;
+}
+
+.budget.over b {
+  color: var(--alarm);
+}
+
+.budget.over .meter i {
+  background: var(--alarm);
+}
+
+.files {
+  overflow: hidden;
+  border-top: 1px solid var(--rule);
+  border-radius: 0 0 calc(var(--r-sheet) - 1px) calc(var(--r-sheet) - 1px);
+}
+
+.files button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 16px 8px 12px;
+  border: 0;
+  border-top: 1px solid var(--rule);
+  /* Not see-through: when a file opens, the rows below slide down over the text they uncover. */
+  background: var(--sheet);
+  font-size: var(--t-13);
+  text-align: left;
+  transition: background-color 0.1s;
+}
+
+.files button:first-child {
+  border-top: 0;
+}
+
+.files button:hover {
+  background: var(--sheet-hover);
+}
+
+.files button:focus-visible {
+  outline-offset: -2px;
+}
+
+.files button .icon {
+  color: var(--graphite);
+}
+
+.files button[aria-expanded="true"] .icon {
+  transform: rotate(90deg);
+}
+
+.files button .mono {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.file-meta {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+  color: var(--graphite);
+  font-size: var(--t-12);
+}
+
+.files pre {
+  max-height: 420px;
+  margin: 0;
+  padding: 14px 16px 16px 38px;
+  overflow: auto;
+  border-top: 1px solid var(--rule);
+  background: var(--paper);
+  font-size: var(--t-12);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.verdict {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 16px;
+}
+
+.verdict b {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  background: var(--ink);
+  color: #fff;
+  font-size: 1.5rem;
+  font-weight: 650;
+}
+
+.verdict p {
+  color: var(--graphite);
+}
+
+.verdict strong {
+  display: block;
+  color: var(--ink);
+  font-size: var(--t-16);
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+/* Counts, as a ledger: what is fine is quiet, what needs a look is not. */
+.tallies {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  overflow: hidden;
+  border-top: 1px solid var(--rule);
+}
+
+.tallies div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin: -1px 0 0 -1px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--rule);
+  border-left: 1px solid var(--rule);
+  font-size: var(--t-13);
+}
+
+.tallies dt {
+  color: var(--graphite);
+}
+
+.tallies dd {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.tallies .none dd {
+  color: var(--graphite);
+  font-weight: 400;
+}
+
+.tallies .some dd {
+  color: var(--caution);
+}
+
+.log li {
+  display: grid;
+  grid-template-columns: 148px 104px minmax(0, 1fr) auto;
+  gap: 2px 16px;
+  align-items: baseline;
+  padding: 8px 16px;
+  border-top: 1px solid var(--rule);
+  line-height: 20px;
+}
+
+.log li:first-child {
+  border-top: 0;
+}
+
+.log time {
+  color: var(--graphite);
+  font-family: var(--font-mono);
+  font-size: var(--t-12);
+  white-space: nowrap;
+}
+
+.log .status {
+  font-size: var(--t-13);
+}
+
+.log .what {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.log .id {
+  color: var(--graphite);
+  font-size: var(--t-12);
+}
+
+.log small {
+  display: block;
+  color: var(--graphite);
+  font-size: var(--t-12);
+}
+
+.log .who {
+  color: var(--graphite);
+  font-size: var(--t-12);
+  white-space: nowrap;
+}
+
+/* ---------- Narrow windows: the console's own ---------- */
+
+@media (max-width: 900px) {
+  .rail-foot .user,
+  .rail-foot .rail-note {
+    display: none;
+  }
+
+  .sync,
+  .sync.warn {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    white-space: nowrap;
+  }
+
+  .sync.warn {
+    flex-wrap: nowrap;
+    align-items: center;
+    color: var(--caution);
+    font-weight: 600;
+  }
+
+  .sync.warn b {
+    flex-basis: auto;
+    padding: 0;
+  }
+
+  .sync.act span {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .budget {
+    justify-items: start;
+    width: 100%;
+  }
+
+  .file-meta span:last-child {
+    display: none;
+  }
+
+  .files pre {
+    padding-left: 16px;
+  }
+
+  .tallies {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .log li {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .log .what {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .log .who {
+    grid-column: 1 / -1;
+  }
+}

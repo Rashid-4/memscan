@@ -6,6 +6,8 @@ Agents learn as they work: conventions, shortcuts, mistakes, and sometimes an in
 
 It has no dependencies (Python 3.11+ standard library only), no server and no account. Memory is Markdown in git.
 
+For an organisation with many repositories, the optional [Team server](#team-server) adds one review inbox, approval rules and an audit log across all of them. You run it yourself, and it never gets write access to a repository.
+
 ```
 $ memscan capture
 Read 5 item(s): 3 proposed, 1 blocked by the scanner, 1 personal, left out.
@@ -107,7 +109,8 @@ The directory decides the state, and an entry in `entries/` counts as approved o
 | `memscan audit [FILE] [--fail-under N]` | Score memory health for this store, or for any export |
 | `memscan test` | Run the assertions in `.memory/tests.toml` |
 | `memscan diff --base REF [--markdown FILE]` | Summarise how a branch changes memory, for the pull request |
-| `memscan serve` | MCP server: agents can search memory and propose, never approve |
+| `memscan serve [--team]` | MCP server: agents can search memory and propose, never approve |
+| `memscan team init`, `login`, `propose`, `push`, `apply`, `status` | Connect the repository to a [Team server](#team-server): one inbox and approval rules across repositories |
 | `memscan pull` | Refresh memory shared from other repositories |
 | `memscan export`, `memscan status`, `memscan list`, `memscan show ID` | Portable export; where things stand |
 
@@ -190,6 +193,26 @@ ref = "v3"
 ```
 
 `memscan pull` copies the source's approved entries into `.memory/shared/` and records a digest in `.memory/sources.lock`. The scan then checks offline that they still match (MS813). Remotes must be `https://` or ssh; one commit is fetched and read from git objects without a checkout.
+
+### Team server
+
+Review in each repository stops scaling at some point: nobody knows where proposals are waiting or who may approve what. [memscan Team](docs/team.md) is a server you host yourself that gives an organisation:
+
+- one inbox for proposals from every repository, person and agent;
+- approval rules: which reviewers, and how many, per repository or directory;
+- search across every memory in effect, and an inventory of agent files and MCP servers;
+- the state of every repository's scan;
+- Slack and signed-webhook notifications, single sign-on (OpenID Connect) and an exportable audit log.
+
+```bash
+memscan-team --config team.toml user add ada@example.com --role admin   # prints a sign-in key once
+memscan-team --config team.toml serve                                   # behind your TLS proxy
+
+memscan team init --url https://memory.example.com --repo acme/web      # in each repository
+memscan team propose "Use pnpm, not npm."                                # or from an agent: memscan serve --team
+```
+
+Git stays the source of truth. A repository's CI tells the server what its agents are told (`memscan team push`) and fetches the reviewers' decisions (`memscan team apply`), which become an ordinary pull request. The server holds no repository credentials, and the repository treats what it sends as untrusted: a decision applies only to exactly the text that was reviewed, and only if it passes the repository's own scan. It is one Python process and one SQLite file, with no dependencies beyond memscan. Setup, rules, single sign-on and the security model are in [docs/team.md](docs/team.md).
 
 ## The scanner
 
@@ -376,6 +399,8 @@ paths = ["docs/*"]
 reason = "The docs explain these flags"
 ```
 
+A repository connected to a [Team server](#team-server) also has a `[team]` table (`url`, `repo`, `branch`), written by `memscan team init`. The token is never in the file.
+
 Unknown keys, rule IDs and severities are errors (exit 2), so a typo never silently turns a check off. When a config disables or ignores anything, the report says so in its header and counts what it hid.
 
 There are no inline "ignore" comments. Anyone who can write a poisoned memory file could also write the comment that silences it.
@@ -492,8 +517,8 @@ python3 -P site/server.py export    # signups as CSV
 ```bash
 python3 -m pip install --require-hashes -r requirements-dev.txt   # pinned, hash-checked tooling
 python3 -m unittest discover -s tests -v
-ruff check src tests examples site && ruff format --check src tests examples site
-mypy && MYPYPATH=src mypy --strict site/build.py site/server.py
+ruff check src tests examples site team && ruff format --check src tests examples site team
+mypy && MYPYPATH=src mypy --strict site/build.py site/server.py && MYPYPATH=src:team mypy --strict team/memscan_team
 ```
 
 The tests build their fixtures in temp directories. Fake credentials are assembled at runtime and invisible characters are written as `\u` escapes, so no source file contains a literal token or hidden character. `tests/test_performance.py` feeds every detector pathological inputs and fails if any of them is super-linear.

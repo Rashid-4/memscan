@@ -26,10 +26,11 @@ jobs:
         with:
           python-version: "3.13"
       - run: python -m pip install --require-hashes -r requirements-dev.txt
-      - run: ruff check src tests examples site
-      - run: ruff format --check src tests examples site
+      - run: ruff check src tests examples site team
+      - run: ruff format --check src tests examples site team
       - run: mypy
       - run: MYPYPATH=src mypy --strict site/build.py site/server.py
+      - run: MYPYPATH=src:team mypy --strict team/memscan_team
 
   test:
     runs-on: ${{ matrix.os }}
@@ -96,6 +97,16 @@ jobs:
           /tmp/venv/bin/memscan sync --check
           /tmp/venv/bin/memscan
           /tmp/venv/bin/python -c "from memscan.memory import console; [console.asset(n[0]) for n in console.ASSETS.values()]"
+      - name: The Team server builds, installs and serves its assets
+        run: |
+          python -m build --no-isolation --wheel --outdir /tmp/team-dist team
+          /tmp/venv/bin/pip install --no-deps /tmp/team-dist/*.whl
+          cd "$(mktemp -d)"
+          /tmp/venv/bin/memscan-team --version
+          /tmp/venv/bin/memscan-team user add ci@example.com --role admin > /dev/null
+          /tmp/venv/bin/memscan-team repo add acme/web > /dev/null
+          /tmp/venv/bin/memscan-team audit | grep -q repo.connected
+          /tmp/venv/bin/python -c "from memscan_team import server; [server.asset(n[0]) for n in server.ASSETS.values()]"
 
   action:
     runs-on: ubuntu-latest

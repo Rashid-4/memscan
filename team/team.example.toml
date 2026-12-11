@@ -1,0 +1,34 @@
+# Settings for a memscan Team server. Unknown keys are errors, so a typo never switches something off.
+#   memscan-team --config team.toml serve
+
+# The address people and CI use. It must match exactly: requests for any other Host are refused.
+base_url = "https://memory.example.com"
+
+# Where the database (team.sqlite3) is kept. Back this directory up.
+data = "/var/lib/memscan-team"
+
+# What to listen on. Keep it on this machine and put a TLS-terminating reverse proxy in front.
+host = "127.0.0.1"
+port = 8770
+
+# Set this when, and only when, every request comes through one proxy of your own. The client address is
+# then the last entry of X-Forwarded-For, the one that proxy appends. Without it, every client behind the
+# proxy shares one rate limit.
+trust_proxy = true
+
+# Single sign-on with OpenID Connect (Google Workspace, Okta, Entra ID, Auth0, Keycloak ...).
+# Register https://memory.example.com/auth/oidc/callback as the redirect URI.
+# [oidc]
+# issuer = "https://accounts.google.com"
+# client_id = "..."
+# client_secret = "..."                  # or the MEMSCAN_TEAM_OIDC_SECRET environment variable
+# allowed_domains = ["example.com"]      # people from these domains are added on first sign-in;
+#                                        # leave it out to admit only people an administrator added
+# default_role = "member"                # member | reviewer
+# require_verified_email = false         # only for a provider that never sends email_verified (Entra ID)
+
+# Notifications for new proposals, decisions and a failing or recovered scan.
+# [notify]
+# slack_webhook = "https://hooks.slack.com/services/..."   # or MEMSCAN_TEAM_SLACK_WEBHOOK
+# webhook = "https://example.com/hooks/memscan"            # JSON, signed with X-Memscan-Signature
+# webhook_secret = "..."                                   # or MEMSCAN_TEAM_WEBHOOK_SECRET

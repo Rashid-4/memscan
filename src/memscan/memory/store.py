@@ -38,6 +38,7 @@ DECISIONS = "decisions.log"
 MAX_ENTRIES = 5000  # per directory
 MAX_INBOX = 500  # an agent in a loop must not be able to flood review
 MAX_LOG_BYTES = 8 * 1024 * 1024
+MAX_RECORD = 16 * 1024  # more than one decision record can ever take
 MAX_DEPTH = 4
 MAX_DECISIONS = 200_000
 DISMISSED = ("rejected", "retired", "superseded")
@@ -126,11 +127,28 @@ def identity(root: Path) -> str:
 _EMAIL = re.compile(r"<([^<>\s]+@[^<>\s]+)>")
 
 
+_BARE_ADDRESS = re.compile(r"[^<>\s@;,]+@[^<>\s@;,]+\Z")
+
+
+def _address(who: str) -> str:
+    """The email address in 'Name <address>' or in a bare 'address', else ''."""
+    found = _EMAIL.search(who)
+    if found:
+        return found.group(1).casefold()
+    return who.strip().casefold() if _BARE_ADDRESS.match(who.strip()) else ""
+
+
 def same_person(a: str, b: str) -> bool:
-    ea, eb = _EMAIL.search(a), _EMAIL.search(b)
+    """Do two identities name one person? By address when both have one, whichever way it is written;
+    otherwise by name, so 'Ada Lovelace' and 'Ada Lovelace <ada@example.com>' are the same person."""
+    ea, eb = _address(a), _address(b)
     if ea and eb:
-        return ea.group(1).casefold() == eb.group(1).casefold()
-    return " ".join(a.split()).casefold() == " ".join(b.split()).casefold()
+        return ea == eb
+
+    def name(who: str) -> str:
+        return " ".join(_EMAIL.sub("", who).split()).casefold()
+
+    return name(a) == name(b) and bool(name(a))
 
 
 def scan_text(text: str, display: str) -> list[Finding]:
@@ -247,6 +265,7 @@ class Store:
         # among shared memory. The scan reports each one; nothing they point at is read.
         self.problems: list[tuple[str, str]] = []
         self.dismissed: dict[str, dict[str, Any]] = {}  # fingerprint -> the decision that dismissed it
+        self.log_unreadable = False  # the decision log exists but could not be read: no approval is known
         self.approvals: dict[str, str] = {}  # fingerprint -> id, where the latest decision approves that text
         self.shared_ok: set[str] = set()  # shared sources whose files match the lock
         self._me: str | None = None
@@ -479,6 +498,7 @@ class Store:
         if not os.path.lexists(path):
             return []
         raw = read_small_file(path, MAX_LOG_BYTES)
+        self.log_unreadable = raw is None
         if raw is None:
             problem = (f"{STORE_DIR}/{DECISIONS}", "is not a regular file under 8 MB; it was not read")
             if problem not in self.problems:
@@ -491,12 +511,20 @@ class Store:
         path = self.dir / DECISIONS
         if os.path.lexists(path) and not stat.S_ISREG(path.lstat().st_mode):
             raise StoreError(f"{STORE_DIR}/{DECISIONS} is not a regular file; refusing to write to it")
+        # A log over the limit is not read at all, and then no approval is known. Stop while there is still
+        # room for the record, before anything else is changed.
+        with contextlib.suppress(FileNotFoundError):
+            if path.stat().st_size + MAX_RECORD > MAX_LOG_BYTES:
+                raise StoreError(
+                    f"{STORE_DIR}/{DECISIONS} has reached its {MAX_LOG_BYTES // (1024 * 1024)} MB limit; "
+                    "nothing was changed"
+                )
         return path
 
-    def _log(self, decision: str, e: Entry, reason: str = "") -> None:
+    def _log(self, decision: str, e: Entry, reason: str = "", by: str | None = None, at: str | None = None) -> None:
         rec = {
-            "at": _now(),
-            "by": self.me,
+            "at": at or _now(),
+            "by": by or self.me,
             "decision": decision,
             "fp": e.fingerprint,
             "id": e.id,
@@ -570,6 +598,7 @@ class Store:
         expires: str = "",
         supersedes: tuple[str, ...] = (),
         author: str | None = None,
+        created: str | None = None,
         allow_flagged: bool = False,
         again: bool = False,
         dry_run: bool = False,
@@ -597,13 +626,17 @@ class Store:
         if len(self.inbox) >= MAX_INBOX:
             return Outcome("invalid", detail=f"the inbox already holds {MAX_INBOX} proposals; review them first")
 
+        # `created` is given when the proposal was made somewhere else, on a known day: carrying a Team
+        # server's decision out twice then writes the same bytes twice.
+        made = entry_mod.parse_date(created) if created else None
+        made = made or today()
         if not expires and self.settings.expire_after:
-            expires = (today() + dt.timedelta(days=self.settings.expire_after)).isoformat()
+            expires = (made + dt.timedelta(days=self.settings.expire_after)).isoformat()
         e = Entry(
             id=self._unique_id(body),
             body=body,
             type=type,
-            created=today().isoformat(),
+            created=made.isoformat(),
             author=_one_line(author if author is not None else self.me),
             source=_one_line(source, 80),
             session=_one_line(session, 80),
@@ -630,19 +663,32 @@ class Store:
         self.by_fingerprint().setdefault(fp, e)
         return Outcome("added", e, findings=findings)
 
-    def approve(self, e: Entry, *, allow_flagged: bool = False) -> list[Entry]:
+    def approve(
+        self, e: Entry, *, allow_flagged: bool = False, by: str | None = None, at: str | None = None
+    ) -> list[Entry]:
         """Approve a proposal: move it into entries/, stamp it and record the decision. Also re-approves an
         entry already in entries/ whose text has no approval on record (it was edited, or put there by
-        hand). Returns the entries it superseded."""
+        hand). `by` names the approvers ('; ' between them) and `at` the time, when the decision was made
+        elsewhere, such as on a memscan Team server; otherwise it is whoever is running the command, now.
+        Returns the entries it superseded."""
+        who = _one_line(by, 300) if by else self.me
+        stamp = at[:10] if at else today().isoformat()
         again = e.state == "approved" and not self.is_approved(e)
         if e.state != "proposed" and not again:
             raise StoreError(f"{e.id} is {'already approved' if e.state == 'approved' else 'not waiting in the inbox'}")
         if e.problems:
             raise StoreError(f"{e.rel}: {e.problems[0].message}; fix it before approving")
-        if self.settings.second_reviewer and (not e.author or same_person(self.me, e.author)):
-            who = f"by you ({e.author})" if e.author else "by nobody on record"
-            raise StoreError(f"{e.id} was proposed {who}; this store requires a second reviewer to approve it")
-        blocking = self.blocking(self.findings_for(e))
+        approvers = [p.strip() for p in who.split(";") if p.strip()]
+        if self.settings.second_reviewer and (not e.author or all(same_person(p, e.author) for p in approvers)):
+            whom = f"by the approver ({e.author})" if e.author else "by nobody on record"
+            raise StoreError(f"{e.id} was proposed {whom}; this store requires a second reviewer to approve it")
+        # Scan the entry as it will be written, approver included: that name can come from somewhere else.
+        unstamped = (e.approved_by, e.approved)
+        e.approved_by, e.approved = who, stamp
+        try:
+            blocking = self.blocking(self.findings_for(e))
+        finally:
+            e.approved_by, e.approved = unstamped
         if blocking and not allow_flagged:
             worst = blocking[0]
             raise StoreError(
@@ -651,7 +697,7 @@ class Store:
             )
         self._log_path()  # fail before anything moves if the decision cannot be recorded
         old, before = e.path, (e.approved_by, e.approved, e.state, e.rel)
-        e.approved_by, e.approved, e.state = self.me, today().isoformat(), "approved"
+        e.approved_by, e.approved, e.state = who, stamp, "approved"
         try:
             if again:
                 self.save(e)
@@ -665,7 +711,7 @@ class Store:
             self._unlink(old)
             self.inbox = [x for x in self.inbox if x is not e]
             self.approved.append(e)
-        self._log("approved", e)
+        self._log("approved", e, by=who, at=at)
         replaced = [x for x in self.approved if x.id in e.supersedes and x is not e]
         for x in replaced:
             self._remove(x)
@@ -673,13 +719,38 @@ class Store:
             self._log("superseded", x, f"by {e.id}")
         return replaced
 
-    def reject(self, e: Entry, reason: str = "") -> None:
+    def in_effect_twin(self, fp: str) -> Entry | None:
+        """An approved or shared entry with this fingerprint, if there is one."""
+        return next((x for x in (*self.approved, *self.shared) if x.fingerprint == fp), None)
+
+    def reject(self, e: Entry, reason: str = "", by: str | None = None, at: str | None = None) -> None:
         if e.state != "proposed":
             raise StoreError(f"{e.id} is not waiting in the inbox (use 'memscan retire' for approved memory)")
         self._log_path()
+        twin = self.in_effect_twin(e.fingerprint)
         self._remove(e)
         e.state = "rejected"
-        self._log("rejected", e, reason)
+        if twin is not None:
+            # The same text is approved. Approval is recorded per text, so logging a rejection here would
+            # take that approval away: this was a stray copy, and removing it is all there is to do.
+            return
+        self._log("rejected", e, reason, by=_one_line(by, 300) if by else None, at=at)
+
+    def dismiss(self, text: str, reason: str = "", by: str | None = None, at: str | None = None) -> None:
+        """Record a rejection of text that never reached this store (it was proposed and rejected on a Team
+        server), so that capturing it again here does not propose it again."""
+        self._log_path()
+        body = normalize_body(text)
+        if self.in_effect_twin(fingerprint(body)) is not None:
+            raise StoreError("this text is approved here; retire it instead")
+        ghost = Entry(id=entry_mod.new_id(body), body=body)
+        self._log("rejected", ghost, reason, by=_one_line(by, 300) if by else None, at=at)
+
+    def discard(self, e: Entry) -> None:
+        """Take a proposal out of the inbox without recording a decision: it should not have been put there."""
+        if e.state != "proposed":
+            raise StoreError(f"{e.id} is not waiting in the inbox")
+        self._remove(e)
 
     def retire(self, e: Entry, reason: str = "") -> None:
         if e.state != "approved":

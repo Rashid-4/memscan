@@ -5,6 +5,25 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Added
+- **memscan Team**, a self-hosted server for reviewing memory across repositories (`team/`, documented in `docs/team.md`).
+  - An organisation-wide inbox: proposals from every connected repository's inbox, from people (`memscan team propose`, or the web app) and from agents (`memscan serve --team`).
+  - Approval rules per repository or directory: named reviewers, a number of approvals, and whether the proposer may count. A directory rule covers everything an agent working there is told, so a wider scope cannot step around it.
+  - Search across all memory in effect, an inventory of agent files and MCP servers, and each repository's scan result and health grade.
+  - Roles (member, reviewer, administrator), sign-in keys, single sign-on with OpenID Connect, Slack and signed-webhook notifications, and an append-only audit log with CSV export.
+  - The server holds no repository credentials. `memscan team push` sends a snapshot from CI and `memscan team apply` fetches decisions and writes them into the working tree, where the generated workflow turns them into one pull request.
+  - `apply` treats the server as untrusted: a decision applies only to exactly the text that was reviewed, every approval passes the repository's own scan and `second-reviewer` rule again, and a rejection never revokes memory the repository approved itself. `push` never sends memory holding a detected credential.
+  - `memscan team init` writes the `[team]` settings and a workflow that never runs on pull requests and pins the address the token may be sent to (`MEMSCAN_TEAM_URL`). `memscan team login`, `logout` and `status` manage a sign-in key kept in an owner-only file.
+  - Fixes from two independent reviews of the Team server, its client and its web app, each with a regression test in `tests/test_team_hardening.py` or `tests/test_team_webapp.py`:
+    - A decision is bound to a digest of everything reviewers are shown (the text to the letter, scope, what it replaces, provenance), not to the loose fingerprint. A look-alike, a scope widened after review or a `supersedes` added later is not approved, and an entry that changes in its repository goes back to review.
+    - The server refuses `Transfer-Encoding`, accepts only a plain `Content-Length`, and closes the connection after any request whose body it did not read, so a proxy's shared connection cannot carry one client's bytes into another's request.
+    - Reviewers can only approve text they are shown exactly as written. Approvals are checked against the rules again when a repository collects them. Authorship of a repository's entry cannot be un-said by sending it again.
+    - Approvers' names are scanned before they are written; a rejection never takes an approval away; retired text returns only if reviewers were told; the decision log cannot be grown past its limit, and `sync` refuses to run on a log it cannot read.
+    - Tokens: one from the environment needs `MEMSCAN_TEAM_URL`; `login` confirms a new address; nothing goes through a proxy to a local server; a pull request is never treated as the default branch.
+    - Limits: bounded work per field and per request, scans outside the transaction, one snapshot per repository at a time, capped connections with a deadline, capped keys and history, rate limits that count failures only and cannot be dodged with `X-Forwarded-For`.
+    - Single sign-on needs a verified address, binds an account to the provider's identity, host-binds its cookie on https, and does not log callbacks that belong to no sign-in.
+    - The web app waits a moment before a newly shown proposal can be decided, forgets a one-time secret on sign-out, and validates the address bar before using it in a request.
+    - The workflow gives each secret only to the steps that use it, tells its own pull request from a fork's, reopens it if it is closed while decisions are outstanding, and can use `MEMSCAN_TEAM_PR_TOKEN` so checks run on it.
+- A memory whose text contains a `memscan:memory` marker line is refused when proposed (it used to pass and then fail the scan). `memscan reject` on a stray copy of approved text removes the copy and keeps the approval. `second-reviewer` compares addresses however they are written.
 - **Reviewed memory for coding agents.** A `.memory/` store in the repository: approved entries, an inbox of proposals, and a decision log.
   - `memscan capture` proposes what agents saved locally (Claude Code auto memory, Gemini CLI project notes, Codex memories) or what a file holds (Markdown, JSON, JSON Lines; Mem0, Zep and MCP memory-server exports). `memscan add` proposes by hand.
   - Every proposal is scanned first. Text with a credential, hidden characters or an instruction aimed at the agent is refused before it is written. Personal memories are left out by default.
