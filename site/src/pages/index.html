@@ -1,23 +1,149 @@
-<section class="hero">
+<section class="hero hero-memory">
   <div class="wrap">
-    <div>
-      <h1>Your coding agents follow instructions you can’t see.</h1>
-      <p class="lead">memscan checks the files AI agents load (CLAUDE.md, AGENTS.md, Cursor and Copilot rules, skills, memory and MCP configs) for hidden text, prompt injection, leaked secrets and risky servers. It runs on your laptop and on every pull request.</p>
-      <div class="install">
-        <code id="install-cmd">pipx install memscan</code>
-        <button class="copy" type="button" data-copy="pipx install memscan">Copy</button>
+    <div class="hero-copy">
+      <h1>Review what your coding agents remember.</h1>
+      <div class="hero-side">
+        <p class="lead">Agents learn as they work: conventions, shortcuts, and now and then an instruction someone planted. memscan collects what Claude Code, Cursor, Codex and Copilot have learned into an inbox in your repository. You approve it like a pull request, memscan writes it to every agent’s own files, and CI fails if anything goes around you.</p>
+        <div class="install">
+          <code id="install-cmd">pipx install memscan</code>
+          <button class="copy" type="button" data-copy="pipx install memscan">Copy</button>
+        </div>
+        <div class="hero-actions">
+          <a class="button" href="#console">Try the review console</a>
+          <a class="button secondary" href="#how">See how it works</a>
+        </div>
+        <ul class="hero-facts">
+          <li>Memory lives in git</li>
+          <li>MIT licensed</li>
+          <li>No account, runs offline</li>
+        </ul>
       </div>
-      <div class="hero-actions">
-        <a class="button" href="#try">Scan a file in your browser</a>
-        <a class="button secondary" href="#ci">Add it to CI</a>
-      </div>
-      <ul class="hero-facts">
-        <li>MIT licensed</li>
-        <li>No dependencies</li>
-        <li>Runs offline</li>
-      </ul>
     </div>
+    <figure class="window" id="console">
+      <div class="window-bar"><span></span><span></span><span></span><code>memscan console</code><em>Live demo with {{console_inbox}} proposals. Approve, edit or reject them: nothing is saved.</em></div>
+      <iframe src="/console-demo/" title="The memscan review console, running on a demo repository" loading="lazy"></iframe>
+    </figure>
+  </div>
+</section>
 
+<section class="band ruled" id="how">
+  <div class="wrap">
+    <div class="band-head">
+      <h2>From something an agent learned to something the team agreed</h2>
+      <p>Every terminal below is real output from memscan {{version}}, produced when this page was built by running the commands on a demo repository.</p>
+    </div>
+    <ol class="steps">
+      <li class="step">
+        <div class="step-copy">
+          <h3>Capture what agents already know</h3>
+          <p><code>memscan capture</code> reads the memory Claude Code and Gemini CLI saved on your machine, or an export from a memory service. Agents can also propose memory as they work, through memscan’s MCP server.</p>
+          <p>Everything is scanned on the way in. Text holding a credential, hidden characters or an instruction aimed at the agent is never written to the repository, and notes about you personally stay on your machine.</p>
+        </div>
+        <figure class="terminal"><div class="terminal-bar"><span></span><span></span><span></span></div><pre>{{mem_capture}}</pre></figure>
+      </li>
+      <li class="step">
+        <div class="step-copy">
+          <h3>Review it like a pull request</h3>
+          <p>Proposals wait in <code>.memory/inbox</code>, where no agent loads them. In the terminal or the console you see who proposed each one, through which agent, and whether it repeats or contradicts what is already approved.</p>
+          <p>Approving records your name and writes the agent files. Rejecting is remembered, so the same text is not proposed again next week.</p>
+        </div>
+        <figure class="terminal"><div class="terminal-bar"><span></span><span></span><span></span></div><pre>{{mem_approve}}</pre></figure>
+      </li>
+      <li class="step wide">
+        <div class="step-copy">
+          <h3>One memory, written the way each agent reads it</h3>
+          <p>An approved memory is a small Markdown file. <code>memscan sync</code> turns it into a marked block in <code>AGENTS.md</code>, a Claude Code rule, a Cursor rule or a Copilot instruction file, scoped to the paths it applies to. Agents read each other’s files, so memscan works out who already gets what and never tells one agent the same thing twice.</p>
+        </div>
+        <div class="sync">
+          <div class="sync-source">
+            <div class="code-title"><code>{{mem_entry_path}}</code></div>
+            <pre class="code-block">{{mem_entry_file}}</pre>
+          </div>
+          <div class="sync-out" data-tabs>
+            <div class="tabs" role="tablist" aria-label="Agent files written from this memory">{{mem_output_tabs}}</div>
+            {{mem_output_panes}}
+          </div>
+        </div>
+      </li>
+      <li class="step">
+        <div class="step-copy">
+          <h3>The gate holds in CI</h3>
+          <p>The same command that scans for poisoning checks the store. A file dropped into <code>.memory/entries</code> without an approval fails. So does a generated file that someone, or some agent, edited by hand, and a rejected memory that reappears in <code>CLAUDE.md</code>.</p>
+          <p>Put <code>.memory/</code> under <code>CODEOWNERS</code> and memory changes need the same review as code.</p>
+        </div>
+        <figure class="terminal"><div class="terminal-bar"><span></span><span></span><span></span></div><pre>{{mem_gate}}</pre></figure>
+      </li>
+    </ol>
+  </div>
+</section>
+
+<section class="band" id="review">
+  <div class="wrap">
+    <div class="band-head">
+      <h2>A pull request says what your agents will be told</h2>
+      <p>A change to memory is a change to how every agent on the team behaves. <code>memscan diff</code> adds a summary to the pull request, so the reviewer reads memories, not front matter.</p>
+    </div>
+    <div class="pr" role="group" aria-label="The summary memscan adds to a pull request">
+      <div class="pr-head"><strong>Agent memory</strong><span>This change alters what your agents are told: {{mem_diff_summary}}.</span></div>
+      <div class="pr-scroll">
+        <table>
+          <thead><tr><th scope="col"></th><th scope="col">Memory</th><th scope="col">Applies to</th><th scope="col">Proposed by</th><th scope="col">Approved by</th></tr></thead>
+          <tbody>
+{{mem_diff_rows}}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band ruled" id="health">
+  <div class="wrap">
+    <div class="band-head">
+      <h2>Memory that stays worth loading</h2>
+      <p>Memory left alone fills with repeats, contradictions and notes about one afternoon. One <a href="https://github.com/mem0ai/mem0/issues/4573">public audit</a> of an automatic memory store found 97.8% of 10,134 entries were junk, including 808 copies of the same preference.</p>
+    </div>
+    <div class="health-grid">
+      <figure class="terminal"><div class="terminal-bar"><span></span><span></span><span></span></div><pre>{{mem_audit}}</pre></figure>
+      <div class="mcp-notes">
+        <div>
+          <h3>Repeats and contradictions</h3>
+          <p>“Use pnpm, not npm” and “use npm, not pnpm” cannot both be right. memscan finds pairs like these before an agent has to choose.</p>
+        </div>
+        <div>
+          <h3>References that rotted</h3>
+          <p>A memory that names a path, an npm script or a make target is checked against the repository. When the file moves, the memory is flagged.</p>
+        </div>
+        <div>
+          <h3>Expiry and a budget</h3>
+          <p>Give memories an expiry so someone looks again. Set a token budget for what loads on every request, and scope the rest to the directories it applies to.</p>
+        </div>
+        <div>
+          <h3>Tests for what agents are told</h3>
+          <p><code>memscan test</code> asserts that a rule is still there, or that the web app’s memory stays under 800 tokens. It fails when someone retires the wrong thing.</p>
+        </div>
+        <div>
+          <h3>Audit any memory store</h3>
+          <p><code>memscan audit export.json</code> scores an export from Mem0, Zep or the MCP memory server the same way, and scans it for secrets and injected instructions.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band dark" id="scanner">
+  <div class="wrap">
+    <div class="band-head">
+      <h2>Underneath, a scanner for everything agents read</h2>
+      <p>Memory is only safe to share if you can trust what is in it. memscan started as a security scanner for agent files, and every proposal, every entry and every pull request still goes through it.</p>
+    </div>
+    <div class="scanner-intro">
+      <div class="scanner-copy">
+        <h3>Agents follow instructions you can’t see</h3>
+        <p>The file on the right looks harmless in review. Switch views to read it the way the model does: Unicode tag characters carry an instruction that GitHub and your editor render as nothing.</p>
+        <p>memscan decodes hidden text, flags instructions to exfiltrate data or skip approvals, finds leaked credentials and checks MCP servers, in <code>CLAUDE.md</code>, <code>AGENTS.md</code>, rules, skills, memory and config.</p>
+        <a class="button light" href="#try">Scan a file in your browser</a>
+      </div>
     <figure class="sheet" data-reveal aria-label="A CLAUDE.md file as rendered on GitHub, and as the agent reads it">
       <div class="sheet-bar">
         <span class="sheet-name"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M3.5 1h6l3.5 3.5v9.75c0 .41-.34.75-.75.75h-8.75a.75.75 0 0 1-.75-.75v-12.5c0-.41.34-.75.75-.75Zm.75 1.5v11h7.25V5.5h-2.75a.75.75 0 0 1-.75-.75V2.5Z"/></svg>CLAUDE.md</span>
@@ -42,6 +168,7 @@
       <figcaption class="verdict" data-pane="verdict-rendered"><span class="sev ok">rendered</span><span class="msg">Nothing looks wrong in review.<br><span>Switch views to see what the agent reads.</span></span></figcaption>
       <figcaption class="verdict" data-pane="verdict" hidden>{{hero_verdict}}</figcaption>
     </figure>
+    </div>
   </div>
 </section>
 
@@ -54,7 +181,7 @@
     <div class="report">
 {{report_rows}}
       <div class="report-foot">
-        <span>{{rule_count}} rules across hidden text, secrets, MCP servers, injection, agent settings, memory hygiene and drift.</span>
+        <span>{{rule_count}} rules across hidden text, secrets, MCP servers, injection, agent settings, drift and the memory store.</span>
         <a href="/rules/">Read every rule</a>
       </div>
     </div>
@@ -129,8 +256,8 @@
 <section class="band" id="ci">
   <div class="wrap">
     <div class="band-head">
-      <h2>Stop poisoned changes before they merge</h2>
-      <p>The GitHub Action annotates the pull request, adds a summary to the run, uploads SARIF to code scanning and fails the check. It needs nothing but the runner’s Python.</p>
+      <h2>One job in CI covers all of it</h2>
+      <p>The GitHub Action scans agent files, checks the memory store, runs your memory tests and adds the memory summary to the pull request. It annotates findings, uploads SARIF to code scanning and needs nothing but the runner’s Python.</p>
     </div>
     <div class="ci-grid">
       <div>
@@ -145,6 +272,8 @@
     <span class="k">runs-on:</span> ubuntu-latest
     <span class="k">steps:</span>
       - <span class="k">uses:</span> actions/checkout@v7
+        <span class="k">with:</span>
+          <span class="k">fetch-depth:</span> 0
       - <span class="k">uses:</span> {{repo_slug}}@v{{version}}
         <span class="k">with:</span>
           <span class="k">fail-on:</span> high</pre>
@@ -190,21 +319,21 @@
 <section class="band ruled" id="coverage">
   <div class="wrap">
     <div class="band-head">
-      <h2>Knows where 14 agents keep their instructions</h2>
-      <p>memscan looks in the places each tool reads from, in the repository and, with <code>--home</code>, in your user directory.</p>
+      <h2>Works with the agents your team already uses</h2>
+      <p>memscan writes memory in eight native formats and scans the files of fourteen tools, in the repository and, with <code>--home</code>, in your user directory.</p>
     </div>
     <table class="coverage">
-      <thead><tr><th scope="col">Tool</th><th scope="col">Files memscan checks</th></tr></thead>
+      <thead><tr><th scope="col">Tool</th><th scope="col">Memory is written to</th><th scope="col">Files memscan scans</th></tr></thead>
       <tbody>
-        <tr><th scope="row">Claude Code</th><td><code>CLAUDE.md</code><code>CLAUDE.local.md</code><code>.claude/agents</code><code>.claude/commands</code><code>SKILL.md</code><code>.claude/settings.json</code><code>.mcp.json</code><code>~/.claude/projects/*/memory</code></td></tr>
-        <tr><th scope="row">Claude Desktop</th><td><code>claude_desktop_config.json</code></td></tr>
-        <tr><th scope="row">Cursor</th><td><code>.cursorrules</code><code>.cursor/rules/*.mdc</code><code>.cursor/mcp.json</code></td></tr>
-        <tr><th scope="row">GitHub Copilot</th><td><code>.github/copilot-instructions.md</code><code>*.instructions.md</code><code>*.prompt.md</code><code>.vscode/mcp.json</code></td></tr>
-        <tr><th scope="row">OpenAI Codex</th><td><code>AGENTS.md</code><code>.codex/config.toml</code><code>~/.codex/memories</code></td></tr>
-        <tr><th scope="row">Gemini CLI</th><td><code>GEMINI.md</code><code>.gemini/settings.json</code></td></tr>
-        <tr><th scope="row">Windsurf</th><td><code>.windsurfrules</code><code>.windsurf/rules</code><code>mcp_config.json</code><code>memories</code></td></tr>
-        <tr><th scope="row">Cline and Roo Code</th><td><code>.clinerules</code><code>.roo/rules</code><code>memory-bank/</code><code>cline_mcp_settings.json</code></td></tr>
-        <tr><th scope="row">Kiro, Amazon Q, Continue, Junie, Goose</th><td><code>.kiro/steering</code><code>.amazonq/rules</code><code>.continue/rules</code><code>.junie/guidelines.md</code><code>.goosehints</code></td></tr>
+        <tr><th scope="row">Claude Code</th><td class="writes"><code>.claude/rules/memscan-*.md</code>, or <code>AGENTS.md</code> when there is no <code>CLAUDE.md</code></td><td><code>CLAUDE.md</code><code>CLAUDE.local.md</code><code>.claude/agents</code><code>.claude/commands</code><code>SKILL.md</code><code>.claude/settings.json</code><code>.mcp.json</code><code>~/.claude/projects/*/memory</code></td></tr>
+        <tr><th scope="row">Claude Desktop</th><td class="writes"><span class="none">not a coding agent</span></td><td><code>claude_desktop_config.json</code></td></tr>
+        <tr><th scope="row">Cursor</th><td class="writes"><code>AGENTS.md</code> or <code>.cursor/rules/memscan-*.mdc</code></td><td><code>.cursorrules</code><code>.cursor/rules/*.mdc</code><code>.cursor/mcp.json</code></td></tr>
+        <tr><th scope="row">GitHub Copilot</th><td class="writes"><code>AGENTS.md</code> or <code>.github/instructions/memscan-*.instructions.md</code></td><td><code>.github/copilot-instructions.md</code><code>*.instructions.md</code><code>*.prompt.md</code><code>.vscode/mcp.json</code></td></tr>
+        <tr><th scope="row">OpenAI Codex</th><td class="writes"><code>AGENTS.md</code>, nested per directory</td><td><code>AGENTS.md</code><code>.codex/config.toml</code><code>~/.codex/memories</code></td></tr>
+        <tr><th scope="row">Gemini CLI</th><td class="writes"><code>GEMINI.md</code>, nested per directory</td><td><code>GEMINI.md</code><code>.gemini/settings.json</code></td></tr>
+        <tr><th scope="row">Windsurf</th><td class="writes"><code>AGENTS.md</code> or <code>.windsurf/rules</code> (<code>.devin/rules</code>)</td><td><code>.windsurfrules</code><code>.windsurf/rules</code><code>mcp_config.json</code><code>memories</code></td></tr>
+        <tr><th scope="row">Cline and Roo Code</th><td class="writes"><code>AGENTS.md</code> or <code>.clinerules/memscan-*.md</code></td><td><code>.clinerules</code><code>.roo/rules</code><code>memory-bank/</code><code>cline_mcp_settings.json</code></td></tr>
+        <tr><th scope="row">Kiro, Amazon Q, Continue, Junie, Goose</th><td class="writes"><code>AGENTS.md</code> or <code>.kiro/steering/memscan-*.md</code></td><td><code>.kiro/steering</code><code>.amazonq/rules</code><code>.continue/rules</code><code>.junie/guidelines.md</code><code>.goosehints</code></td></tr>
       </tbody>
     </table>
   </div>
@@ -229,34 +358,35 @@
   <div class="wrap">
     <div class="band-head">
       <h2>Free for every repository</h2>
-      <p>The scanner is open source and always will be. We’re building a Team plan for organisations that need one view across every repository.</p>
+      <p>Everything on this page is open source and always will be. We’re building a Team plan for organisations that want one inbox and one policy across every repository.</p>
     </div>
     <div class="plans">
       <div class="plan">
         <h3>Open source</h3>
         <p class="price">$0 <small>forever</small></p>
-        <p>Everything you need to scan and gate a repository.</p>
+        <p>Reviewed memory and the scanner, for as many repositories as you like.</p>
         <ul>
-          <li>CLI, GitHub Action and pre-commit hook</li>
-          <li>All {{rule_count}} rules</li>
-          <li>Live MCP tool inspection and pinning</li>
-          <li><code>memscan fix</code> for hidden characters</li>
-          <li>Baseline and drift checks</li>
-          <li>SARIF, JSON and GitHub annotations</li>
-          <li>Runs offline, no account</li>
+          <li>Memory store in git, with the inbox, approvals and decision log</li>
+          <li>Review console and terminal review</li>
+          <li>Sync to eight agent formats, with path scoping</li>
+          <li>MCP server so any agent can search and propose</li>
+          <li>Health audit, memory tests and pull request summaries</li>
+          <li>Memory shared between repositories, pinned by a lock file</li>
+          <li>All {{rule_count}} rules, live MCP inspection, SARIF</li>
+          <li>CLI, GitHub Action and pre-commit hook; no account</li>
         </ul>
-        <a class="button" href="/docs/#install">Install memscan</a>
+        <a class="button" href="/docs/#memory">Set up a repository</a>
       </div>
       <div class="plan team">
         <h3>Team <span class="tag">Early access</span></h3>
         <p class="price">{{team_price}} <small>per month per organisation, planned</small></p>
-        <p>One place to see and approve what your agents read, across every repository and laptop.</p>
+        <p>One place to review what agents learn across every repository, without anyone running a command.</p>
         <ul>
-          <li>Inventory of every agent file and MCP server in your organisation</li>
-          <li>Review and approve changes to agent memory and MCP servers</li>
-          <li>Policies: required pinning, blocked servers, allowed hosts</li>
-          <li>Slack alerts when agent config changes</li>
-          <li>SSO and an audit log</li>
+          <li>An organisation-wide inbox: proposals from every repository and laptop</li>
+          <li>Required reviewers and approval rules per repository or path</li>
+          <li>Search and inventory of every memory, agent file and MCP server</li>
+          <li>Slack and GitHub notifications for new proposals and failed gates</li>
+          <li>SSO, and an audit log you can export</li>
         </ul>
         <form class="waitlist" data-waitlist data-endpoint="{{waitlist_endpoint}}" novalidate>
           <label class="field">Work email<input type="email" name="email" autocomplete="email" required maxlength="254"></label>
@@ -303,22 +433,38 @@
     <div class="faq">
       <div>
         <details>
-          <summary>Does memscan send my code anywhere?</summary>
-          <p>No. The scanner and the GitHub Action read files locally and send nothing anywhere. <code>memscan mcp</code> only talks to the servers you configured. The playground on this page runs in your browser, and the file you paste never leaves it.</p>
+          <summary>Where is the memory stored?</summary>
+          <p>In your repository, as Markdown files under <code>.memory/</code>. There is no server and no account. Cloning the repository gives a teammate, and their agents, the same memory.</p>
         </details>
         <details>
-          <summary>How is this different from a secret scanner?</summary>
-          <p>Secret scanners look for credentials. memscan reads files the way an agent does: it decodes hidden Unicode, flags instructions to exfiltrate data or skip approvals, checks MCP servers for unpinned packages and plain HTTP, and tracks changes against a reviewed baseline. It finds secrets too, because agent files are a common place for them to leak.</p>
+          <summary>Does it replace CLAUDE.md or AGENTS.md?</summary>
+          <p>No. Your hand-written instructions stay as they are. memscan adds one marked block to <code>AGENTS.md</code>, or its own files next to yours, and only ever rewrites those.</p>
         </details>
         <details>
-          <summary>Will it flag my legitimate CLAUDE.md?</summary>
-          <p>It understands negated guidance such as “never commit .env” and treats quoted phrases as examples. When something is intentional, accept it with <code>memscan baseline</code>, or scope it with an ignore entry in <code>.memscan.toml</code>, which requires a reason.</p>
+          <summary>What if an agent writes to its memory files directly?</summary>
+          <p>Agents will keep saving notes on your machine; <code>memscan capture</code> turns those into proposals. If an agent, or a person, edits the approved set or a generated file in the repository, the scan fails in CI until it goes through review.</p>
+        </details>
+        <details>
+          <summary>How is this different from Mem0 or Zep?</summary>
+          <p>Those are memory services for applications you build. memscan is for the coding agents your team already uses: memory lives in git, a person approves it, and it is written into the files those agents read. You can audit an export from either with <code>memscan audit</code>.</p>
+        </details>
+        <details>
+          <summary>Do agents need the MCP server?</summary>
+          <p>No. Agents get approved memory from their own instruction files, which works everywhere. The MCP server is optional: it lets an agent search memory and propose something new while it works. It cannot approve, edit or delete.</p>
         </details>
       </div>
       <div>
         <details>
-          <summary>Can an attacker get past it?</summary>
-          <p>The hidden-text, secret, MCP and settings rules are exact. The prompt-injection rules are heuristics, so a clean result means “nothing obvious”, not “safe”. The baseline catches any change to agent files, whatever its wording.</p>
+          <summary>Does memscan send my code anywhere?</summary>
+          <p>No. Everything reads and writes local files. The console listens on your machine only. <code>memscan pull</code> fetches the repositories you name, and <code>memscan mcp</code> talks to the servers you configured. The playground on this page runs in your browser.</p>
+        </details>
+        <details>
+          <summary>Can an attacker get past the scanner?</summary>
+          <p>The hidden-text, secret, MCP and store rules are exact. The prompt-injection rules are heuristics, so a clean result means “nothing obvious”, not “safe”. That is why memory also needs a person’s approval, and why the store fails closed when that approval is missing.</p>
+        </details>
+        <details>
+          <summary>Who counts as the approver?</summary>
+          <p>The git identity of whoever runs <code>memscan approve</code>, recorded in the entry and the decision log. The scan catches an entry with no approval on record, and one edited after approval. Someone who can edit both the entry and the log could still forge one, so the control that matters is who may merge changes to <code>.memory/</code>: protect it with <code>CODEOWNERS</code>. Set <code>second-reviewer</code> to require that the approver is not the proposer.</p>
         </details>
         <details>
           <summary>Does it run my MCP servers?</summary>
@@ -326,7 +472,7 @@
         </details>
         <details>
           <summary>What will the Team plan cost?</summary>
-          <p>We plan to charge {{team_price}} per month per organisation. Early-access teams help decide what it includes before it launches, and the open-source scanner stays free.</p>
+          <p>We plan to charge {{team_price}} per month per organisation. Early-access teams help decide what it includes before it launches, and everything that is open source today stays free.</p>
         </details>
       </div>
     </div>
@@ -336,12 +482,12 @@
 <section class="band dark">
   <div class="wrap closing">
     <div>
-      <h2>Scan the repository you have open right now</h2>
-      <p>One command. No account, no config, nothing sent anywhere.</p>
+      <h2>Give the repository you have open a memory</h2>
+      <p>Install it, then run it at the top of a repository. No account, no server, nothing sent anywhere.</p>
     </div>
     <div class="install">
-      <code>pipx run memscan</code>
-      <button class="copy" type="button" data-copy="pipx run memscan">Copy</button>
+      <code>pipx install memscan &amp;&amp; memscan init</code>
+      <button class="copy" type="button" data-copy="pipx install memscan &amp;&amp; memscan init">Copy</button>
     </div>
   </div>
 </section>

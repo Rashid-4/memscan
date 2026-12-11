@@ -13,6 +13,10 @@ memscan reads files that an attacker may control, for example a pull request in 
 - A scanned file that makes memscan hang, use unbounded memory, crash with a traceback instead of exit code 2, or read files outside the scanned tree.
 - A scanned file that gets raw control characters, secret values or GitHub workflow commands (`::...`) into memscan's output.
 - A scanned file or config that injects commands into `action.yml` or the workflows.
+- Anything that gets text into a file `memscan sync` writes without that text being a valid, approved entry, or that makes the scan pass while a generated file, an entry or shared memory has been tampered with.
+- A repository, config, manifest or lock file that makes `memscan sync`, `pull` or `console` write, delete or read outside the repository, or run a command.
+- A web page that can read from or act on a running `memscan console` (cross-site requests, DNS rebinding, script injection through memory text).
+- An MCP client that can approve, edit or delete memory through `memscan serve`, crash it, or get non-protocol output onto its stdout.
 
 These are not vulnerabilities; please open a normal issue instead:
 
@@ -21,6 +25,7 @@ These are not vulnerabilities; please open a normal issue instead:
 
 ## Hardening notes for users
 
-- **Protect your config and baseline.** In CI, `.memscan.toml` and `.memscan-baseline.json` come from the branch under test, so a malicious change could also weaken them. Put both under `CODEOWNERS` review, or run the action with `config: none` and a baseline taken from the default branch.
+- **Protect your config, baseline and memory.** In CI, `.memscan.toml`, `.memscan-baseline.json` and `.memory/` come from the branch under test, so a malicious change could also weaken them. Put all three under `CODEOWNERS` review, or run the action with `config: none` and a baseline taken from the default branch.
+- **Approval is a record, not a lock.** An entry counts as approved only when `.memory/decisions.log` holds an approval for its exact text, so a file dropped into `entries/` or edited after approval is caught. Someone who can edit both the entry and the log can still forge one, and the approver's name comes from git config or `$MEMSCAN_AUTHOR`. Branch protection on `.memory/` is what makes approval mean something; `second-reviewer = true` adds a check that the approver is not the proposer.
 - **Pin the action.** Reference it by release tag or commit SHA, not a moving branch.
-- **Know the limits.** A clean scan means "nothing obvious", not "safe". memscan does not run MCP servers or inspect the tool descriptions they serve at runtime.
+- **Know the limits.** A clean scan means "nothing obvious", not "safe". The scan does not start MCP servers; `memscan mcp` does, with your consent, to read the tool descriptions they serve.

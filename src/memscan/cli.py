@@ -11,15 +11,22 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from . import __version__, baseline, config, fix, inspect_mcp, report
+from . import __version__, baseline, cli_memory, config, fix, inspect_mcp, report
 from .catalog import RULES
-from .discovery import atomic_write, discover
+from .cliutil import EXIT_ERROR, EXIT_FINDINGS, EXIT_OK
+from .cliutil import err as _err
+from .cliutil import silence_stdout as _silence_stdout
+from .cliutil import warn as _warn
+from .cliutil import write as _write
+from .config import MemoryConfig
+from .discovery import atomic_write, discover, display_path
 from .engine import scan_files, sort_findings
+from .memory import policy
+from .memory.store import ENTRIES, INBOX, SHARED, STORE_DIR, Store, StoreError, _is_real_dir, find_root
 from .models import AgentFile, Finding, Severity
 from .textutil import visible
 
-COMMANDS = ("scan", "baseline", "mcp", "fix", "init", "rules", "files")
-EXIT_OK, EXIT_FINDINGS, EXIT_ERROR = 0, 1, 2
+COMMANDS = ("scan", "baseline", "mcp", "fix", "init", "rules", "files", *cli_memory.COMMANDS)
 
 
 def _severity(value: str) -> Severity | None:
@@ -106,13 +113,22 @@ def _add_report_args(p: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="memscan",
-        description="Scan AI agent memory, rules and MCP config for poisoning, hidden text and leaked secrets.",
-        epilog="Exit codes: 0 no findings at or above --fail-on, 1 findings, 2 error.",
+        description="Reviewed memory for coding agents: capture what agents learn, approve it like code, write it "
+        "to every agent's own files, and scan all of it for poisoning, hidden text and leaked secrets.",
+        epilog="Run 'memscan COMMAND --help' for a command's options. With no command, memscan scans the current "
+        "directory. Exit codes: 0 nothing at or above --fail-on, 1 findings (or a failed check), 2 error.",
     )
     parser.add_argument("-V", "--version", action="version", version=f"memscan {__version__}")
-    sub = parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND", title="commands")
 
-    scan = sub.add_parser("scan", help="scan for findings (default command)")
+    init = sub.add_parser("init", help="set up memscan here: memory store, config, CI workflow, first scan")
+    init.add_argument("--no-workflow", action="store_true", help="don't write .github/workflows/memscan.yml")
+    init.add_argument("--force", action="store_true", help="overwrite files that already exist")
+    init.set_defaults(func=cmd_init)
+
+    cli_memory.add_parsers(sub)
+
+    scan = sub.add_parser("scan", help="scan agent files and the memory store for findings (the default command)")
     _add_common_args(scan)
     _add_report_args(scan)
     scan.add_argument(
@@ -172,42 +188,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fixer.set_defaults(func=cmd_fix)
 
-    init = sub.add_parser("init", help="set up memscan in this repository (config, CI workflow, first scan)")
-    init.add_argument("--no-workflow", action="store_true", help="don't write .github/workflows/memscan.yml")
-    init.add_argument("--force", action="store_true", help="overwrite files that already exist")
-    init.set_defaults(func=cmd_init)
-
     files = sub.add_parser("files", help="list the agent files memscan would scan")
     _add_common_args(files)
     files.set_defaults(func=cmd_files)
     return parser
-
-
-def _write(path: str | None, content: str, append: bool = False) -> None:
-    if path:
-        with open(path, "a" if append else "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(content)
-        return
-    try:
-        sys.stdout.write(content)
-        sys.stdout.flush()
-    except BrokenPipeError:
-        _silence_stdout()  # `memscan | head`: the reader left; keep the exit code, skip the traceback
-
-
-def _silence_stdout() -> None:
-    with contextlib.suppress(OSError, ValueError):
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, sys.stdout.fileno())
-
-
-def _warn(message: str) -> None:
-    print(report.safe_lines(f"warning: {visible(message, 300)}"), file=sys.stderr)
-
-
-def _err(message: str) -> None:
-    """Errors can quote config keys, paths or baseline names from the scanned tree: sanitize them too."""
-    print(report.safe_lines(f"memscan: {visible(message, 600)}"), file=sys.stderr)
 
 
 def _use_color(args: argparse.Namespace) -> bool:
@@ -242,6 +226,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
     files, warnings = _discover(args, cfg)
     result = scan_files(files)
     warnings = warnings + result.warnings
+    found, notes, managed = _memory_findings(args, cfg, files)
+    result.findings = sort_findings(result.findings + found)
+    warnings += notes
     findings, suppressed, baseline_name = result.findings, 0, None
 
     if not args.no_baseline:
@@ -253,6 +240,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 _err(f"cannot use baseline {bpath}: {e}")
                 return EXIT_ERROR
             baseline_name = str(bpath)
+            # Files the store manages are reviewed through the store; reporting them as drift too is noise.
+            findings = [f for f in findings if not (f.rule.id in ("MS701", "MS704") and _is_managed(f.path, managed))]
         elif cfg.baseline:
             _err(f"baseline file not found: {bpath}")
             return EXIT_ERROR
@@ -261,6 +250,77 @@ def cmd_scan(args: argparse.Namespace) -> int:
         where = ", ".join(args.paths) + (" and your home directory" if args.home else "")
         warnings.append(f"no agent instruction, memory or MCP config files found under {where}")
     return _emit(args, cfg, files, findings, warnings, suppressed=suppressed, baseline_name=baseline_name)
+
+
+MAX_STORES = 20
+
+
+def _memory_settings(root: Path, args: argparse.Namespace, cfg: config.Config, warnings: list[str]) -> MemoryConfig:
+    """[memory] settings for a store. One that is not in the current directory has its own config file."""
+    if root == Path(os.path.abspath(".")) or args.no_config or args.config:
+        return cfg.memory
+    try:
+        return config.load(None, cwd=root).memory
+    except config.ConfigError as e:
+        warnings.append(f"using default memory settings for {display_path(root)}: {e}")
+        return MemoryConfig()
+
+
+def _memory_findings(
+    args: argparse.Namespace, cfg: config.Config, files: list[AgentFile]
+) -> tuple[list[Finding], list[str], set[str]]:
+    """Store rules for every memory store at, above or below the scanned paths, and generated memory that no
+    store accounts for. Returns (findings, warnings, paths the stores manage, for the baseline)."""
+    found: list[Finding] = []
+    warnings: list[str] = []
+    roots: dict[Path, None] = {}
+    for p in args.paths:
+        here = Path(os.path.abspath(p))
+        base = here if here.is_dir() else here.parent
+        link = base / STORE_DIR
+        if link.is_symlink():
+            found.append(
+                Finding(
+                    RULES["MS801"],
+                    display_path(link),
+                    1,
+                    1,
+                    f"{STORE_DIR} is a symlink. A memory store is never read through one, so none of its "
+                    "rules are being checked; make it a real directory",
+                    RULES["MS801"].severity,
+                    "",
+                    "store-symlink",
+                )
+            )
+        root = find_root(base)
+        if root is not None:
+            roots[root] = None
+    for f in files:  # stores below the scanned paths, such as packages in a monorepo
+        parts = f.path.parts
+        if STORE_DIR in parts[:-1]:
+            root = Path(*parts[: parts.index(STORE_DIR)])
+            if _is_real_dir(root / STORE_DIR):
+                roots[root] = None
+    if len(roots) > MAX_STORES:
+        warnings.append(f"found {len(roots)} memory stores; only the first {MAX_STORES} were checked")
+
+    planned: set[str] = set()
+    managed: set[str] = set()
+    for root in list(roots)[:MAX_STORES]:
+        store = Store(root, _memory_settings(root, args, cfg, warnings))
+        more, notes, outputs = policy.check(store, files)
+        found += more
+        warnings += notes
+        planned |= {display_path(root / o.path) for o in outputs}
+        # Entries and the files memscan owns outright are reviewed through the store, not the baseline.
+        managed |= {display_path(store.dir / sub) + "/" for sub in (ENTRIES, INBOX, SHARED)}
+        managed |= {display_path(root / o.path) for o in outputs if o.kind == "file"}
+    found += policy.unaccounted(files, planned, have_store=bool(roots))
+    return found, warnings, managed
+
+
+def _is_managed(path: str, managed: set[str]) -> bool:
+    return path in managed or any(m.endswith("/") and path.startswith(m) for m in managed)
 
 
 def _emit(
@@ -438,6 +498,20 @@ min-severity = "low"
 # rules = ["MS405"]
 # paths = ["docs/*"]
 # reason = "The docs explain these flags"
+
+[memory]
+# Which agents 'memscan sync' writes approved memory for. AGENTS.md is read by Codex, Cursor, Copilot,
+# Devin (Windsurf), Cline, Kiro and others. Add cursor, copilot, windsurf, cline or kiro to also write
+# their own rule files; an agent never gets the same memory from two files.
+agents = [{agents}]
+budget = 2500             # tokens of always-loaded memory per agent before MS811 fires
+# expire-after = "180d"   # new memories get an expiry date, so someone looks at them again
+# second-reviewer = true  # the approver must not be the person who proposed the memory
+
+# [[memory.source]]       # memory shared from another repository, pinned by 'memscan pull'
+# name = "org"
+# git = "https://github.com/your-org/agent-memory"
+# ref = "main"
 """
 
 _WORKFLOW_TEMPLATE = """name: memscan
@@ -455,40 +529,71 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # 'memscan diff' compares with the base branch
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - run: python -m pip install memscan=={version}
+      # Hostile content, a bypassed review and agent files that drifted from the store all fail here.
       - run: memscan --format github --markdown "$GITHUB_STEP_SUMMARY"
+      - run: memscan test
+      - if: github.event_name == 'pull_request'
+        run: memscan diff --base "origin/$GITHUB_BASE_REF" --markdown "$GITHUB_STEP_SUMMARY"
 """
 
 
+def detect_agents(root: Path) -> list[str]:
+    """Which agents to write memory for. AGENTS.md reaches Codex, Cursor, Copilot, Devin, Cline, Kiro and
+    more, so it is always on. Claude Code and Gemini CLI get their own files when the repository shows they
+    are in use; memscan leaves those out again wherever the agent already reads AGENTS.md."""
+    agents = ["agents-md", "claude"]
+    if os.path.lexists(root / "GEMINI.md") or os.path.lexists(root / ".gemini"):
+        agents.append("gemini")
+    return agents
+
+
 def cmd_init(args: argparse.Namespace) -> int:
-    planned = [(Path(config.CONFIG_NAME), _CONFIG_TEMPLATE)]
+    root = Path.cwd()
+    agents = detect_agents(root)
+    planned = [(Path(config.CONFIG_NAME), _CONFIG_TEMPLATE.format(agents=", ".join(f'"{a}"' for a in agents)))]
     if not args.no_workflow:
         planned.append((Path(".github/workflows/memscan.yml"), _WORKFLOW_TEMPLATE.format(version=__version__)))
+    kept_config = False
+    here = root.resolve()
+    for path, _ in planned:
+        parent = (root / path).parent.resolve()
+        if (root / path).is_symlink() or not (parent == here or here in parent.parents):
+            _err(f"refusing to write {path}: it is reached through a symlink")
+            return EXIT_ERROR
     for path, content in planned:
         if path.exists() and not args.force:
             print(f"kept     {path} (exists; use --force to overwrite)")
+            kept_config = kept_config or path.name == config.CONFIG_NAME
             continue
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(path, content)
         print(f"wrote    {path}")
+    for made in Store.create(root):
+        print(f"wrote    {made}")
     print()
     files, _warnings = discover(["."])
     result = scan_files(files)
     counts = report.summary_counts(result.findings)
     found = ", ".join(f"{n} {k}" for k, n in counts.items() if n) or "no findings"
     print(f"First scan: {len(files)} agent file(s), {found}.")
+    print(f"Memory will be written for: {', '.join(agents)}.", end="")
+    print(" Edit [memory] agents in .memscan.toml to change that." if not kept_config else "")
+    if kept_config and "[memory]" not in Path(config.CONFIG_NAME).read_text(encoding="utf-8", errors="replace"):
+        print("Your existing config has no [memory] table; the defaults (agents-md, claude) apply until you add one.")
     print("Next:")
+    print("  1. Collect what your agents already learned with 'memscan capture', or add one with 'memscan add TEXT'.")
+    print("  2. Review proposals: 'memscan review' in the terminal or 'memscan console' in a browser.")
+    print("  3. Commit .memory/ and the agent files 'memscan sync' wrote. CI then checks every change.")
     if result.findings:
-        print("  1. Run 'memscan' and review each finding. 'memscan fix' removes hidden characters safely.")
-        print("  2. When what remains is intentional, run 'memscan baseline' and commit the baseline.")
-    else:
-        print("  1. Run 'memscan baseline' and commit it, so changes to agent files show up in review.")
-    print("  3. Protect the config and baseline: add .memscan.toml and .memscan-baseline.json to CODEOWNERS.")
+        print("  4. Run 'memscan' and review each finding. 'memscan fix' removes hidden characters safely.")
+    print("  Protect the gate: add .memory/, .memscan.toml and .memscan-baseline.json to CODEOWNERS.")
     if any(f.kind == "mcp-config" for f in files):
-        print("  4. Check what your MCP servers publish: 'memscan mcp', then 'memscan mcp --update-lock' to pin it.")
+        print("  Check what your MCP servers publish: 'memscan mcp', then 'memscan mcp --update-lock' to pin it.")
     return EXIT_OK
 
 
@@ -569,7 +674,7 @@ def main(argv: list[str] | None = None) -> int:
     except BrokenPipeError:
         _silence_stdout()
         return EXIT_OK
-    except config.ConfigError as e:
+    except (config.ConfigError, StoreError) as e:
         _err(str(e))
         return EXIT_ERROR
     except OSError as e:

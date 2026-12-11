@@ -77,6 +77,29 @@ if (sheet) {
   }
 }
 
+// Tabs: [data-tabs] wraps a role="tablist" and its panels. Arrow keys move between tabs.
+for (const group of document.querySelectorAll("[data-tabs]")) {
+  const tabs = [...group.querySelectorAll('[role="tab"]')];
+  const select = (tab, focus) => {
+    for (const t of tabs) {
+      const on = t === tab;
+      t.setAttribute("aria-selected", String(on));
+      t.tabIndex = on ? 0 : -1;
+      document.getElementById(t.getAttribute("aria-controls")).hidden = !on;
+    }
+    if (focus) tab.focus();
+  };
+  tabs.forEach((tab, i) => {
+    tab.addEventListener("click", () => select(tab, false));
+    tab.addEventListener("keydown", (e) => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+      if (!step) return;
+      e.preventDefault();
+      select(tabs[(i + step + tabs.length) % tabs.length], true);
+    });
+  });
+}
+
 // Early-access form.
 const form = document.querySelector("[data-waitlist]");
 if (form) {

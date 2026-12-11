@@ -1,3 +1,5 @@
 include CHANGELOG.md SECURITY.md requirements-dev.in requirements-dev.txt action.yml .pre-commit-hooks.yaml
 recursive-include tests *.py
 recursive-include examples *.py
+recursive-include src/memscan/memory/console_assets *
+recursive-include docs *.md

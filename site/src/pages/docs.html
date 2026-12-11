@@ -3,9 +3,19 @@
     <p>Start</p>
     <a href="#install">Install</a>
     <a href="#quick-start">Quick start</a>
+    <p>Memory</p>
+    <a href="#memory">How the store works</a>
+    <a href="#capture">Capture and propose</a>
+    <a href="#review">Review</a>
+    <a href="#sync">Sync to agents</a>
+    <a href="#entries">Entries, scope and expiry</a>
+    <a href="#serve">MCP server for agents</a>
+    <a href="#health">Health and tests</a>
+    <a href="#shared">Share between repositories</a>
+    <a href="#memory-ci">Memory in CI</a>
+    <p>Scanner</p>
     <a href="#report">Reading a report</a>
     <a href="#scanned">What gets scanned</a>
-    <a href="#init">Set up a repository</a>
     <a href="#fix">Fix hidden characters</a>
     <a href="#mcp">Inspect MCP servers</a>
     <p>Configure</p>
@@ -27,7 +37,7 @@
 
   <article class="prose">
     <h1>Documentation</h1>
-    <p class="lead">memscan checks the files AI coding agents read as instructions, memory and configuration. This page covers installing it, tuning it for your repository and running it in CI.</p>
+    <p class="lead">memscan keeps a reviewed memory for the coding agents used in a repository, writes it into each agent’s own files, and scans everything those agents read. This page covers setting it up, reviewing memory, tuning the scanner and running both in CI.</p>
 
     <h2 id="install">Install</h2>
     <p>memscan needs Python 3.11 or newer and has no dependencies. Install it as a standalone command:</p>
@@ -38,12 +48,174 @@ uvx memscan</pre>
     <p>Check the install with <code>memscan --version</code>. It should print <code>memscan {{version}}</code>.</p>
 
     <h2 id="quick-start">Quick start</h2>
-    <p>Run memscan from the root of a repository:</p>
-<pre>memscan                 # scan the current directory
-memscan path/to/repo    # scan another directory
-memscan files           # list the files memscan would read
-memscan rules MS101     # explain a rule</pre>
-    <p>memscan exits with 1 when a finding is high severity or worse, so you can put it in scripts and CI straight away. Lower the bar with <code>--fail-on medium</code>, or report without failing with <code>--fail-on never</code>.</p>
+    <p>Run these at the top of a repository:</p>
+<pre>memscan init            # creates .memory/, .memscan.toml and a CI workflow, then scans
+memscan capture         # proposes what your agents have already learned
+memscan console         # review the proposals in your browser (or: memscan review)
+git add -A &amp;&amp; git commit -m "Add reviewed agent memory"</pre>
+    <p>From then on your agents read the approved memory from their own instruction files, and CI fails when memory or an agent file changes without review. To use only the scanner, skip all of that and run <code>memscan</code>: it scans the current directory and exits with 1 when a finding is high severity or worse.</p>
+
+    <h2 id="memory">How the store works</h2>
+    <p>A memory store is a <code>.memory/</code> directory in your repository. Everything in it is plain text, and git is the only database.</p>
+    <table>
+      <thead><tr><th>Path</th><th>What it holds</th></tr></thead>
+      <tbody>
+        <tr><td><code>.memory/entries/</code></td><td>Approved memories, one Markdown file each. This is what agents are told.</td></tr>
+        <tr><td><code>.memory/inbox/</code></td><td>Proposals waiting for review. No agent loads them.</td></tr>
+        <tr><td><code>.memory/shared/</code></td><td>Memories pinned from other repositories by <code>memscan pull</code>.</td></tr>
+        <tr><td><code>.memory/decisions.log</code></td><td>Who approved, rejected, retired or renewed what, and when. Rejected text is recorded as a fingerprint, never as text.</td></tr>
+        <tr><td><code>.memory/outputs.txt</code></td><td>The agent files the last sync wrote, so they can be cleaned up.</td></tr>
+        <tr><td><code>.memory/tests.toml</code></td><td>Optional assertions about what agents are told.</td></tr>
+      </tbody>
+    </table>
+    <p>The directory an entry sits in decides its state, and an entry in <code>entries/</code> counts as approved only when <code>decisions.log</code> holds an approval for that exact text. A file dropped in by hand, or edited after it was approved, is not written to agents and fails the scan. Run memory commands from anywhere inside the repository; memscan finds the store by walking up.</p>
+    <p><code>memscan status</code> shows where things stand, and what to do next:</p>
+<pre>Memory store for acme
+
+  approved  7 memories (2 path-scoped)
+  inbox     3 waiting for review (oldest from 2026-12-10)
+  health    A (97/100): 1 stale reference(s)
+  sync      agent files match the store
+  loaded    agents-md ~141, claude ~140 tokens (budget 2500)</pre>
+
+    <h2 id="capture">Capture and propose</h2>
+    <p>There are three ways a memory reaches the inbox.</p>
+    <p><strong>From what agents saved on your machine.</strong> <code>memscan capture</code> reads Claude Code’s auto memory for this repository (<code>~/.claude/projects/&lt;project&gt;/memory</code>) and Gemini CLI’s project notes (<code>~/.gemini/tmp/&lt;project&gt;/memory</code>). Add <code>--from codex</code> for Codex CLI’s generated memories, or <code>--from FILE</code> for a Markdown file, a directory of them, or a JSON or JSON Lines export such as Mem0’s list response, Zep’s edges or the MCP memory server’s <code>memory.jsonl</code>.</p>
+<pre>memscan capture --dry-run             # show what would be proposed
+memscan capture                       # Claude Code and Gemini CLI, this repository
+memscan capture --from export.json    # anything else</pre>
+    <p><strong>By hand.</strong></p>
+<pre>memscan add "Use pnpm, not npm." --type convention
+memscan add "Server components by default." --path "apps/web/**" --expires 180d
+memscan add "Use bun, not pnpm." --supersedes mem_56bd551e63 --approve</pre>
+    <p><strong>From an agent while it works</strong>, through the <a href="#serve">MCP server</a>.</p>
+    <p>Every proposal is scanned before it is written. Text with a finding at or above <code>block-on</code> (high by default), such as a credential, hidden characters or an instruction aimed at the agent, is refused and never reaches the repository; <code>--allow-flagged</code> puts it in the inbox for review instead. A memory that is already stored, or that someone rejected or retired, is not proposed again unless you pass <code>--again</code>. Memories about you personally (Claude Code’s <code>user</code> type) are left out unless you pass <code>--include-personal</code>.</p>
+
+    <h2 id="review">Review</h2>
+<pre>memscan console         # a local web app
+memscan review          # one proposal at a time in the terminal
+memscan approve ID...   # or --all
+memscan reject ID... --reason "we use a tests/ directory"</pre>
+    <p>For each proposal you see who proposed it and through which agent and session, where it would be loaded, what the scanner found, and any approved memory it repeats or contradicts. Approving stamps the entry with your git identity, moves it to <code>entries/</code>, records the decision and syncs the agent files. Use <code>--no-sync</code> to leave the agent files for later.</p>
+    <p>The console listens on <code>127.0.0.1</code> only. It needs the session token from the address memscan prints, checks the <code>Host</code> header to defeat DNS rebinding, accepts changes only as JSON from its own origin, and never inserts memory text into the page as HTML. Every decision names the revision of the entry that was on screen, so if the file changes underneath you the console refuses and shows the new text. It edits your working tree, exactly as the commands do; committing is still up to you.</p>
+    <p>Approved memory is changed with <code>memscan retire ID</code> and <code>memscan renew ID --expires 180d</code>. To change its text, edit the entry file and run <code>memscan approve ID</code> again: an edited entry has no approval on record, so it stops being written to agents until someone approves the new text.</p>
+    <p class="callout"><strong>Who approved it?</strong> The approver is the git identity of whoever ran the command, written into the entry and the log. An entry and its record in the log are both files, so someone who can edit both can forge an approval. What enforces review is who may merge changes to <code>.memory/</code>: add it to <code>CODEOWNERS</code> with branch protection. With <code>second-reviewer = true</code>, memscan also refuses an approval by the person who proposed the memory, and CI fails if one is committed.</p>
+
+    <h2 id="sync">Sync to agents</h2>
+    <p><code>memscan sync</code> writes approved memory into the files each agent loads. Choose the agents in <code>.memscan.toml</code>:</p>
+<pre>[memory]
+agents = ["agents-md", "claude"]</pre>
+    <table>
+      <thead><tr><th>Agent</th><th>Written to</th><th>Path-scoped memory</th></tr></thead>
+      <tbody>
+        <tr><td><code>agents-md</code></td><td>A marked block in <code>AGENTS.md</code>. Read by Codex, Cursor, Copilot, Devin (Windsurf), Cline, Kiro, Zed and others.</td><td>A block in that directory’s <code>AGENTS.md</code> when the scope is one directory; otherwise a labelled section in the root file.</td></tr>
+        <tr><td><code>claude</code></td><td><code>.claude/rules/memscan-memory.md</code></td><td><code>.claude/rules/memscan-*.md</code> with <code>paths:</code></td></tr>
+        <tr><td><code>cursor</code></td><td><code>.cursor/rules/memscan-memory.mdc</code>, <code>alwaysApply: true</code></td><td><code>.mdc</code> files with <code>globs:</code></td></tr>
+        <tr><td><code>copilot</code></td><td><code>.github/instructions/memscan-memory.instructions.md</code></td><td><code>applyTo:</code></td></tr>
+        <tr><td><code>gemini</code></td><td>A marked block in <code>GEMINI.md</code></td><td>As for <code>agents-md</code></td></tr>
+        <tr><td><code>windsurf</code></td><td><code>.windsurf/rules/memscan-memory.md</code> (<code>.devin/rules</code> if the repository has a <code>.devin</code> directory)</td><td>One <code>trigger: glob</code> file per glob</td></tr>
+        <tr><td><code>cline</code></td><td><code>.clinerules/memscan-memory.md</code></td><td><code>paths:</code></td></tr>
+        <tr><td><code>kiro</code></td><td><code>.kiro/steering/memscan-memory.md</code></td><td><code>inclusion: fileMatch</code></td></tr>
+      </tbody>
+    </table>
+    <p>Agents read each other’s files, so the same memory in two files would be loaded, and paid for, twice. memscan works out what each agent already receives and writes only the rest:</p>
+    <ul>
+      <li>Cursor, Copilot, Windsurf, Cline and Kiro read <code>AGENTS.md</code>. With <code>agents-md</code> configured, their own files only carry memory restricted to them with <code>agents</code>.</li>
+      <li>Claude Code (2.1.277 and later) reads <code>AGENTS.md</code> itself when the repository has no <code>CLAUDE.md</code>. With a <code>CLAUDE.md</code> it gets its own rule files, unless that file imports <code>@AGENTS.md</code>, in which case only directory-scoped memory is written as Claude rules.</li>
+      <li>Gemini CLI reads <code>AGENTS.md</code> only if <code>context.fileName</code> in <code>.gemini/settings.json</code> names it.</li>
+    </ul>
+    <p>memscan owns the files it names <code>memscan-*</code> and the text between its markers in <code>AGENTS.md</code> and <code>GEMINI.md</code>. It never touches anything else, refuses to write through a symlink that leaves the repository, and leaves a file alone if its markers are damaged. Output is ordered by title and does not depend on the date, so two branches that each add a memory merge cleanly and <code>memscan sync --check</code> gives the same answer for the same commit.</p>
+<pre>memscan sync --check                          # exit 1 if any agent file is out of date
+memscan context --agent claude --path apps/web/page.tsx   # what applies there</pre>
+
+    <h2 id="entries">Entries, scope and expiry</h2>
+    <p>An entry is a Markdown file with a small front matter block:</p>
+<pre>---
+id: mem_3f9a1c2e4b
+type: convention
+created: 2026-12-10
+author: Ada Lovelace &lt;ada@example.com&gt;
+source: claude-code
+origin: feedback_pnpm.md
+paths: [apps/web/**]
+expires: 2027-06-10
+approved_by: Grace Hopper &lt;grace@example.com&gt;
+approved: 2026-12-11
+---
+Use pnpm, not npm. The lockfile is pnpm-lock.yaml.</pre>
+    <table>
+      <thead><tr><th>Field</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td><code>id</code>, <code>created</code></td><td>Required. The id is derived from the text when memscan creates the entry.</td></tr>
+        <tr><td><code>type</code></td><td><code>warning</code>, <code>convention</code>, <code>workflow</code>, <code>decision</code>, <code>fact</code>, <code>preference</code>, <code>reference</code> or <code>note</code>. Sections are written in that order.</td></tr>
+        <tr><td><code>author</code>, <code>source</code>, <code>session</code>, <code>origin</code>, <code>evidence</code></td><td>Provenance: who proposed it, through which agent and session, from which file, and a pointer to why.</td></tr>
+        <tr><td><code>paths</code></td><td>Globs relative to the repository root. The memory loads only when an agent works on a matching path. <code>*</code>, <code>**</code> and <code>?</code> are the wildcards.</td></tr>
+        <tr><td><code>agents</code></td><td>Write this memory only for these agents.</td></tr>
+        <tr><td><code>tags</code></td><td>Free labels, searchable through the MCP server.</td></tr>
+        <tr><td><code>expires</code></td><td>A date. Past it, the scan reports MS806 until someone retires or renews the memory. Set a default with <code>expire-after</code>.</td></tr>
+        <tr><td><code>supersedes</code></td><td>Ids this memory replaces. Approving it retires them.</td></tr>
+        <tr><td><code>approved_by</code>, <code>approved</code></td><td>Written by <code>memscan approve</code>.</td></tr>
+      </tbody>
+    </table>
+    <p>The front matter is a strict subset of YAML: one <code>key: value</code> per line, strings and inline lists only. Unknown keys are errors, so a typo such as <code>expire:</code> cannot silently produce a memory that never expires. Prefix your own keys with <code>x_</code>. A memory is at most 4,000 characters; write one fact or rule per entry.</p>
+
+    <h2 id="serve">MCP server for agents</h2>
+    <p><code>memscan serve</code> is an MCP server over stdio with three tools: <code>memory_search</code>, <code>memory_context</code> and <code>memory_propose</code>. An agent can look up approved memory and suggest something new. It cannot approve, edit or delete. A proposal goes through the same scan as any other and lands in the inbox, tagged with the agent’s name and session.</p>
+<pre>{
+  "mcpServers": {
+    "memory": { "command": "memscan", "args": ["serve"] }
+  }
+}</pre>
+    <p>Put that in <code>.mcp.json</code> (Claude Code), <code>.cursor/mcp.json</code> or your agent’s equivalent. The server is optional: agents get approved memory from their instruction files whether or not it runs. One session may make at most 30 proposals, so an agent stuck in a loop cannot flood review.</p>
+
+    <h2 id="health">Health and tests</h2>
+<pre>memscan audit                       # score this repository's approved memory
+memscan audit export.json           # or any export
+memscan audit --fail-under 80       # gate on the score</pre>
+    <p>The audit reports memories that repeat each other, pairs that contradict (“use X, not Y” against “use Y, not X”, or the same instruction with and without “never”), references in backticks to paths, npm scripts and make targets that no longer exist, expired entries, and entries unlikely to help: too short, too generic, a question, or a note about one session. The same findings appear in the scan as <a href="/rules/#MS806">MS806 to MS810</a>. The contradiction and low-value checks are heuristics; read both memories before acting.</p>
+    <p>Everything without a <code>paths</code> scope is loaded on every request. MS811 fires when that exceeds <code>budget</code> tokens for an agent (2,500 by default, estimated at four characters a token), or when a file would exceed the agent’s own limit and be silently cut.</p>
+    <p>Acceptance tests assert what an agent is told. Put them in <code>.memory/tests.toml</code>:</p>
+<pre>[[test]]
+name = "Everyone is told not to push to main"
+includes = ["push directly to main"]
+
+[[test]]
+name = "Web memory stays small and current"
+agent = "claude"              # default: every configured agent
+path = "apps/web/page.tsx"    # default: memory with no path scope
+includes = ["server components"]
+excludes = ["pages router"]
+max-tokens = 800</pre>
+    <p><code>memscan test</code> exits with 1 when an assertion fails, for example because someone retired the wrong memory or scoped one to the wrong directory.</p>
+
+    <h2 id="shared">Share between repositories</h2>
+    <p>Keep organisation-wide memory in one repository with its own store, and pin it from the others:</p>
+<pre>[[memory.source]]
+name = "org"
+git = "https://github.com/acme/agent-memory"
+ref = "v3"                  # a branch, tag or commit
+
+[[memory.source]]
+name = "platform"
+path = "../platform"        # or a directory on disk</pre>
+<pre>memscan pull                # copies approved entries into .memory/shared/, writes .memory/sources.lock</pre>
+    <p>Only approved, valid entries are copied, each is scanned, and a source with a blocking finding is refused whole. The lock records a digest of what was pulled. The scan then checks, without touching the network, that <code>.memory/shared/</code> still matches the lock (MS813), so shared memory changes only through <code>pull</code>, in a commit someone reviews. Remotes must be <code>https://</code> or ssh; memscan fetches one commit and reads the entries from git objects without checking anything out.</p>
+    <p>To move memory by hand, <code>memscan export</code> writes approved memory as JSON or Markdown, and <code>memscan capture --from</code> reads it back in as proposals. Approval is never carried across: the receiving repository reviews it again.</p>
+
+    <h2 id="memory-ci">Memory in CI</h2>
+    <p>The scan checks the store that governs each path it is given, including one above a subdirectory or inside a package, and it reports a <code>.memory</code> that is a symlink. These fail a pull request at the default <code>--fail-on high</code>:</p>
+    <table>
+      <thead><tr><th>Rule</th><th>What happened</th></tr></thead>
+      <tbody>
+        <tr><td><a href="/rules/#MS801">MS801</a></td><td>An entry is malformed, or two share an id.</td></tr>
+        <tr><td><a href="/rules/#MS802">MS802</a></td><td>A file is in <code>entries/</code> with no approval on record for its text: it was dropped in by hand, or edited after approval.</td></tr>
+        <tr><td><a href="/rules/#MS803">MS803</a></td><td>With <code>second-reviewer</code>: the proposer approved their own memory.</td></tr>
+        <tr><td><a href="/rules/#MS804">MS804</a></td><td>A generated agent file differs from the store, or memory marked as generated sits in a file the store does not write.</td></tr>
+        <tr><td><a href="/rules/#MS805">MS805</a></td><td>A rejected or retired memory is back in a file agents load. (Text still waiting in the inbox is medium.)</td></tr>
+        <tr><td><a href="/rules/#MS813">MS813</a></td><td>Shared memory does not match its lock, or something is under <code>shared/</code> that <code>pull</code> did not write. That source is not written to agents.</td></tr>
+      </tbody>
+    </table>
+    <p>Content rules apply to entries too, so a proposal committed with a blocking finding fails as it would anywhere else. <code>memscan diff --base origin/main</code> summarises how a branch changes memory; add <code>--markdown "$GITHUB_STEP_SUMMARY"</code> to put it on the pull request. It reads the base commit from git objects, so the checkout needs history (<code>fetch-depth: 0</code>). The workflow <code>memscan init</code> writes does all of this.</p>
 
     <h2 id="report">Reading a report</h2>
     <p>Findings are grouped by file, most severe first. Each one has a severity, a <code>line:column</code> location, a rule ID and a message, followed by the line it was found on:</p>
@@ -68,10 +240,9 @@ memscan rules MS101     # explain a rule</pre>
     </table>
     <p><code>node_modules</code>, virtual environments, build output and <code>.git</code> are skipped. Add other files with <code>--include 'prompts/*.md'</code> and skip paths with <code>--exclude 'tests/fixtures/*'</code>. Globs use fnmatch rules, where <code>*</code> also matches <code>/</code>.</p>
 
-    <h2 id="init">Set up a repository</h2>
-    <p>From the repository root:</p>
+    <h2 id="init">What init writes</h2>
 <pre>memscan init</pre>
-    <p>This writes a commented <code>.memscan.toml</code> and a GitHub Actions workflow at <code>.github/workflows/memscan.yml</code> that installs this exact version of memscan, then runs a first scan and tells you what to do next. It never overwrites files unless you pass <code>--force</code>, and skips the workflow with <code>--no-workflow</code>. It doesn't create a baseline: accepting findings should be a decision you make after reviewing them.</p>
+    <p>This creates the <code>.memory/</code> store, a commented <code>.memscan.toml</code> and a GitHub Actions workflow at <code>.github/workflows/memscan.yml</code> that installs this exact version of memscan, then runs a first scan and tells you what to do next. It never overwrites files unless you pass <code>--force</code>, and skips the workflow with <code>--no-workflow</code>. It doesn't create a baseline: accepting findings should be a decision you make after reviewing them.</p>
 
     <h2 id="fix">Fix hidden characters</h2>
 <pre>memscan fix --dry-run   # show what would change; exits 1 if anything would
@@ -104,7 +275,14 @@ disable = ["MS304"]         # rules to turn off everywhere
 baseline = ".memscan-baseline.json"
 
 [severity]
-MS404 = "high"              # change a rule's severity</pre>
+MS404 = "high"              # change a rule's severity
+
+[memory]
+agents = ["agents-md", "claude"]   # who 'memscan sync' writes for
+budget = 2500               # tokens of always-loaded memory per agent
+expire-after = "180d"       # default lifetime of a new memory
+second-reviewer = true      # the approver must not be the proposer
+block-on = "high"           # refuse proposals with findings at this level</pre>
     <p>Command-line options override the file, and <code>--include</code>, <code>--exclude</code> and <code>--disable</code> add to it. Use <code>--config FILE</code> to read another file, or <code>--no-config</code> to ignore it. Unknown keys, rule IDs and severities stop the scan with exit code 2, so a typo can’t quietly switch a check off.</p>
 
     <h2 id="ignore">Ignoring findings</h2>
@@ -145,15 +323,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0       # lets the action compare memory with the base branch
       - uses: {{repo_slug}}@v{{version}}
         with:
           fail-on: high        # default: the config file, else high
           # paths: "."         # space-separated
           # config: none       # ignore .memscan.toml from the branch under test
+          # memory: "false"    # skip memory tests and the pull request summary
           # upload-sarif: "false"</pre>
-    <p>The action runs memscan from source with the runner’s Python, annotates findings on the pull request, adds a table to the run summary, uploads SARIF to code scanning and fails if anything reaches <code>fail-on</code>. Its output <code>exit-code</code> is 0, 1 or 2.</p>
+    <p>The action runs memscan from source with the runner’s Python, annotates findings on the pull request, adds a table to the run summary, uploads SARIF to code scanning and fails if anything reaches <code>fail-on</code>. When the repository has a memory store it also runs <code>memscan test</code> and, on pull requests, adds the <code>memscan diff</code> summary. Its output <code>exit-code</code> is 0, 1 or 2.</p>
     <p>Code scanning on private repositories needs GitHub Advanced Security. The upload is skipped for pull requests from forks, which can’t write security events; annotations still appear.</p>
-    <p class="callout"><strong>Protect your config and baseline.</strong> In CI, <code>.memscan.toml</code> and <code>.memscan-baseline.json</code> come from the branch under test, so a malicious pull request could weaken them in the same change. Add both to <code>CODEOWNERS</code> with branch protection, or run the action with <code>config: none</code> and a baseline from your default branch.</p>
+    <p class="callout"><strong>Protect your config, baseline and memory.</strong> In CI, <code>.memscan.toml</code>, <code>.memscan-baseline.json</code> and <code>.memory/</code> come from the branch under test, so a malicious pull request could weaken them in the same change. Add all three to <code>CODEOWNERS</code> with branch protection, or run the action with <code>config: none</code> and a baseline from your default branch.</p>
 
     <h2 id="pre-commit">pre-commit</h2>
 <pre>repos:
@@ -200,8 +381,9 @@ jobs:
     <ul>
       <li><strong>No hangs.</strong> Every pattern is bounded and runs in linear time. A test feeds each detector pathological input on every build.</li>
       <li><strong>No escapes from the tree.</strong> Symlinks are followed only when they point inside the directory being scanned, so a link to <code>~/.ssh/id_rsa</code> is skipped, not printed. FIFOs, devices and files over 5 MB are skipped.</li>
-      <li><strong>Safe output.</strong> Invisible and control characters are escaped, secrets are redacted, no line of output can start a GitHub workflow command, and the Markdown summary is HTML-escaped.</li>
-      <li><strong>Offline.</strong> The scanner makes no network requests.</li>
+      <li><strong>Safe output.</strong> Invisible and control characters are escaped, secrets are redacted, nothing in the output can be read as a GitHub workflow command (a leading <code>::</code> and the older <code>##[</code> form are broken up), and the Markdown summary is HTML-escaped.</li>
+      <li><strong>Offline.</strong> The scanner makes no network requests. The only commands that do are <code>memscan pull</code> (the git remotes you configured) and <code>memscan mcp</code> (your MCP servers).</li>
+      <li><strong>A closed gate.</strong> Text reaches an agent file only from a valid, approved entry. Proposals are scanned before they are written, the store never follows symlinks, and <code>sync</code> only rewrites files and marked blocks it owns.</li>
     </ul>
 
     <h2 id="limits">Limitations</h2>
@@ -209,6 +391,9 @@ jobs:
       <li>The prompt-injection rules are English-language heuristics, and a determined attacker can phrase around them. The hidden-text, secret, MCP and settings rules are far more exact, and the baseline catches any change regardless of wording.</li>
       <li>The static scan doesn't run MCP servers; use <code>memscan mcp</code> to inspect what they publish. It reads descriptions, not behaviour: a server can still do something different when a tool is called.</li>
       <li>Each file gets at most 1,000 MCP servers or allow rules checked and 25 findings reported per rule. The report says how many more there were.</li>
+      <li>memscan reads the memory agents keep in files. Memory an agent keeps only in its own service, such as Copilot’s, cannot be captured; export it and use <code>memscan capture --from</code>.</li>
+      <li><code>agents</code> on an entry controls which files it is written to. An agent that reads another agent’s file will still see it there.</li>
+      <li>Token counts are estimates (four characters a token). Use them to budget, not to bill.</li>
     </ul>
   </article>
 </div>

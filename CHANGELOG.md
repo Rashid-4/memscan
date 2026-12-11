@@ -5,6 +5,29 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Added
+- **Reviewed memory for coding agents.** A `.memory/` store in the repository: approved entries, an inbox of proposals, and a decision log.
+  - `memscan capture` proposes what agents saved locally (Claude Code auto memory, Gemini CLI project notes, Codex memories) or what a file holds (Markdown, JSON, JSON Lines; Mem0, Zep and MCP memory-server exports). `memscan add` proposes by hand.
+  - Every proposal is scanned first. Text with a credential, hidden characters or an instruction aimed at the agent is refused before it is written. Personal memories are left out by default.
+  - `memscan review` (terminal) and `memscan console` (local web app) show provenance, scanner findings, and what a proposal repeats or contradicts. `approve`, `reject`, `retire` and `renew` record who decided. Rejected text is remembered by fingerprint and not proposed again.
+  - `memscan sync` writes approved memory in eight native formats (AGENTS.md, Claude Code, Cursor, Copilot, Gemini CLI, Windsurf/Devin, Cline, Kiro), scoped by path, and never gives one agent the same memory through two files. `sync --check` is deterministic.
+  - Rules MS801 to MS814: the scan fails when an entry is malformed or unapproved, a generated file drifted, rejected memory reappears, or shared memory changed; and it reports expired, repeated, contradictory, stale and low-value memories and an exceeded token budget.
+  - `memscan audit` scores memory health for the store or for any export. `memscan test` runs assertions about what an agent is told. `memscan diff` summarises a branch's memory changes for the pull request.
+  - `memscan serve`: an MCP server with search, context and propose. It cannot approve, edit or delete.
+  - `memscan pull`: memory shared from other repositories, pinned by `.memory/sources.lock` and verified offline.
+  - `memscan export`, `status`, `list`, `show`, `context`.
+- The GitHub Action runs `memscan test` and adds the memory summary to pull requests when the repository has a store (`memory: "false"` to skip).
+- Fixes from an independent review of the memory store, each with a regression test in `tests/test_memory_hardening.py`:
+  - Shared memory is loaded through the same file listing the lock digest covers, so nothing under `.memory/shared/` renders without it; stray files there are reported (MS813).
+  - Store directories that are symlinks are never read, written or deleted through, and are reported (MS801).
+  - An entry is in effect only with an approval on record for its exact text. Hand-written or edited entries are not rendered and fail MS802 until re-approved.
+  - `show` and `review` print the whole memory; nothing is truncated before approval.
+  - Memory marked as generated in a file the store does not write is reported (MS804), with or without a store. Store rules run for stores above and below the scanned path.
+  - No command's output can be read as a workflow command: `::` and `##[` are broken up, and single-line fields cannot contain line breaks.
+  - Every printed field is sanitised and redacted, not only the body.
+  - The console acts on the revision that was on screen, closes refused connections, and refuses to save a redacted body back.
+  - `sync` never writes into `.git` or `.memory`, even through a linked `AGENTS.md`; scopes that name one directory share one block.
+  - Bounded: git blobs are sized before they are read, manifest parsing and MCP search are linear, and MCP proposals are capped in every field.
+- `memscan init` now also creates the memory store and a workflow that runs the scan, the memory tests and the pull request summary.
 - `memscan mcp`:
   - Starts the configured MCP servers (with consent) over stdio, streamable HTTP or legacy SSE.
   - Lists their tools, prompts, resources and server instructions.

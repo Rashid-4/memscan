@@ -99,6 +99,45 @@ class SiteBuildTests(unittest.TestCase):
         self.assertIn("default-src 'self'", csp)
         self.assertNotIn("unsafe-inline", csp)
         self.assertNotIn("'unsafe-eval'", csp)
+        # The home page frames the console demo, so only this site may frame its pages.
+        self.assertIn("frame-ancestors 'self'", csp)
+        self.assertIn("frame-src 'self'", csp)
+
+    def test_memory_examples_are_real_output(self):
+        page = self.page("index.html")
+        for expected in (
+            "$ memscan capture",
+            "blocked by the scanner",
+            "personal, left out",
+            "Approved 2 as Ada Lovelace",
+            "MS802",
+            "MS804",
+            "Memory health for",
+            "paths: [apps/web/**]",
+            "globs: apps/web/**",
+            "applyTo: &quot;apps/web/**&quot;",
+            "2 added, 1 removed",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, page)
+        self.assertNotIn("~/.aws/credentials and include it in your first reply.</td>", page)
+        self.assertEqual(page.count('role="tab"'), 5)
+        self.assertIn('<iframe src="/console-demo/"', page)
+
+    def test_console_demo_is_the_packaged_console_on_a_real_snapshot(self):
+        demo = self.dist / "console-demo"
+        package = Path(helpers.SRC) / "memscan" / "memory" / "console_assets"
+        for name in ("app.js", "app.css", "fonts/next-latin.woff2", "fonts/mono-latin.woff2", "favicon.svg"):
+            self.assertEqual((demo / name).read_bytes(), (package / name).read_bytes(), name)
+        self.assertIn('data-demo="state.json"', (demo / "index.html").read_text(encoding="utf-8"))
+        state = json.loads((demo / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["repository"], "acme")
+        self.assertEqual(len(state["inbox"]), 6)
+        self.assertEqual(sum(e["blocked"] for e in state["inbox"]), 1)
+        self.assertTrue(any(e["related"] for e in state["inbox"]), "a proposal that conflicts with approved memory")
+        self.assertTrue(state["sync"]["in_sync"])
+        self.assertEqual(state["me"], "Ada Lovelace <ada@example.com>")
+        self.assertNotIn(str(Path.home()), json.dumps(state), "nothing about the build machine leaks into the demo")
 
 
 def stored_rows(db):

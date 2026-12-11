@@ -1,5 +1,5 @@
 name: memscan
-description: Scan AI agent memory, rules and MCP config for prompt injection, hidden text and leaked secrets
+description: Review what coding agents remember, and scan agent memory, rules and MCP config for poisoning and leaked secrets
 branding:
   icon: shield
   color: red
@@ -17,6 +17,9 @@ inputs:
   config:
     description: Config file path. Empty means .memscan.toml or [tool.memscan] in pyproject.toml; 'none' ignores config files
     default: ""
+  memory:
+    description: When the repository has a memory store (.memory/), run 'memscan test' and add the memory summary to pull requests
+    default: "true"
   upload-sarif:
     description: Upload results to GitHub code scanning (needs `security-events write`; skipped for pull requests from forks)
     default: "true"
@@ -28,6 +31,9 @@ outputs:
   exit-code:
     description: 0 = clean, 1 = findings at or above fail-on, 2 = error
     value: ${{ steps.scan.outputs.exit-code }}
+  test-exit-code:
+    description: Result of 'memscan test' (0 = passed or no tests, 1 = an assertion failed); empty when it did not run
+    value: ${{ steps.memory.outputs.test-exit-code }}
 
 runs:
   using: composite
@@ -62,6 +68,34 @@ runs:
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
         if [ "$code" -ge 2 ]; then exit "$code"; fi
 
+    - name: Memory tests and pull request summary
+      id: memory
+      if: >-
+        always() && inputs.memory == 'true' &&
+        (steps.scan.outputs.exit-code == '0' || steps.scan.outputs.exit-code == '1')
+      shell: bash
+      env:
+        MEMSCAN_SRC: ${{ github.action_path }}/src
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        if [ ! -d .memory ] || [ -L .memory ]; then exit 0; fi
+        PY="$(command -v python3 || command -v python)"
+        memscan() { PYTHONPATH="$MEMSCAN_SRC" "$PY" -P -m memscan "$@"; }
+        if [ -n "$BASE_SHA" ]; then
+          if git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            # The summary is information for the reviewer; a problem producing it must not fail the job.
+            memscan diff --base "$BASE_SHA" --markdown "${GITHUB_STEP_SUMMARY:-/dev/null}" || true
+          else
+            echo "::notice::memscan could not compare memory with the base branch. Use fetch-depth: 0 with actions/checkout to add the memory summary."
+          fi
+        fi
+        set +e
+        memscan test
+        code=$?
+        set -e
+        echo "test-exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ "$code" -ge 2 ]; then exit "$code"; fi
+
     - name: Upload SARIF to code scanning
       if: >-
         always() && inputs.upload-sarif == 'true' &&
@@ -73,8 +107,16 @@ runs:
         category: memscan
 
     - name: Fail on findings
-      if: steps.scan.outputs.exit-code == '1'
+      if: always() && (steps.scan.outputs.exit-code == '1' || steps.memory.outputs.test-exit-code == '1')
       shell: bash
+      env:
+        SCAN: ${{ steps.scan.outputs.exit-code }}
+        TESTS: ${{ steps.memory.outputs.test-exit-code }}
       run: |
-        echo "::error::memscan found issues in agent memory, rules or MCP config. See the annotations and the scan log."
+        if [ "$SCAN" = "1" ]; then
+          echo "::error::memscan found issues in agent memory, rules or MCP config. See the annotations and the scan log."
+        fi
+        if [ "$TESTS" = "1" ]; then
+          echo "::error::A memory acceptance test failed. See the 'Memory tests' step."
+        fi
         exit 1

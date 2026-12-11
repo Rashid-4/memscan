@@ -74,6 +74,7 @@ RULE_DIRS = {
     ".junie",
     ".codex",
     ".gemini",
+    ".devin",
 }
 GITHUB_SUFFIXES = (".instructions.md", ".prompt.md", ".chatmode.md", ".agent.md")
 TEXT_EXTS = {".md", ".mdc", ".markdown", ".txt", ""}
@@ -156,6 +157,11 @@ def classify(rel: str | PurePosixPath) -> str | None:
         return None
     if name == "skill.md":
         return "skill"
+    if ".memory" in dirs:  # a memscan store: approved, proposed and shared entries
+        at = dirs.index(".memory")
+        if dirs[at + 1 : at + 2] in (["entries"], ["inbox"], ["shared"]) and ext == ".md":
+            return "memory"
+        # Anything else in a store is classified like any other file, so an AGENTS.md hidden there is seen.
     if name == "memory.md" or "memory-bank" in dirs:
         return "memory"
     if ".claude" in dirs and "memory" in dirs:

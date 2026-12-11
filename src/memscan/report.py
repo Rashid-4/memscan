@@ -75,9 +75,21 @@ class Context:
     notes: list[str] = field(default_factory=list)  # extra lines under the header
 
 
+_COMMAND_START = re.compile(r"(?m)(^|\r)([^\S\n]*)::")
+
+
 def safe_lines(text: str) -> str:
-    """Indent any line that would start with '::', so CI runners never parse it as a workflow command."""
-    return re.sub(r"(?m)^(\s*)::", r"\1 ::", text)
+    """Keep any line of output from being read as a GitHub Actions workflow command.
+
+    The runner trims leading whitespace before it looks for '::', and it also accepts the older
+    '##[command]' form anywhere in a line. Indenting is therefore not enough: both tokens are broken up."""
+    return _COMMAND_START.sub(r"\1\2: :", text).replace("##[", "## [")
+
+
+def json_text(payload: object) -> str:
+    """JSON for stdout or a file: ASCII-only, with '##[' written as an escape inside strings. The decoded
+    value is unchanged, and no line of it can be read as a workflow command in a CI log."""
+    return json.dumps(payload, indent=2, ensure_ascii=True).replace("##[", "#\\u0023[") + "\n"
 
 
 def summary_counts(findings: list[Finding]) -> dict[str, int]:
@@ -99,6 +111,11 @@ def _config_note(ctx: Context) -> str | None:
         parts.append(f"{len(cfg.severity)} severity override(s)")
     if cfg.exclude:
         parts.append(f"excludes {', '.join(cfg.exclude)}")
+    memory = cfg.memory
+    if memory.block_on != Severity.HIGH:
+        parts.append(f"memory block-on {memory.block_on.label if memory.block_on is not None else 'never'}")
+    if not memory.agents:
+        parts.append("memory written for no agents")
     if not cfg.source and not parts:
         return None
     label = f"config {cfg.source}" if cfg.source else "options"
@@ -250,7 +267,7 @@ def render_json(ctx: Context) -> str:
             },
             indent=2,
             ensure_ascii=True,
-        )
+        ).replace("##[", "#\\u0023[")  # see json_text()
         + "\n"
     )
 
@@ -321,7 +338,7 @@ def render_sarif(findings: list[Finding]) -> str:
             },
             indent=2,
             ensure_ascii=True,
-        )
+        ).replace("##[", "#\\u0023[")  # see json_text()
         + "\n"
     )
 

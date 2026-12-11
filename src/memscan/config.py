@@ -15,6 +15,18 @@
     paths = ["docs/*"]
     reason = "The docs explain these flags"
 
+    [memory]
+    agents = ["agents-md", "claude", "cursor"]   # which agents `memscan sync` writes for
+    budget = 2500                                # tokens of always-loaded memory per agent
+    expire-after = "180d"                        # default lifetime of a new memory
+    second-reviewer = true                       # the approver must not be the proposer
+    block-on = "high"                            # refuse proposals with findings at this level
+
+    [[memory.source]]                            # memory shared from another repository
+    name = "org"
+    git = "https://github.com/acme/agent-memory"
+    ref = "v3"
+
 Command-line options override the file. Unknown keys and rule IDs are errors, so typos never silently
 turn a check off.
 """
@@ -22,6 +34,7 @@ turn a check off.
 from __future__ import annotations
 
 import fnmatch
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,11 +42,18 @@ from typing import Any
 
 from .catalog import RULES
 from .discovery import read_regular_file
+from .memory.entry import AGENT_IDS
 from .models import Finding, Severity
 
 CONFIG_NAME = ".memscan.toml"
-_KEYS = {"fail-on", "min-severity", "include", "exclude", "disable", "baseline", "severity", "ignore"}
+_KEYS = {"fail-on", "min-severity", "include", "exclude", "disable", "baseline", "severity", "ignore", "memory"}
 _IGNORE_KEYS = {"rules", "paths", "reason"}
+_MEMORY_KEYS = {"agents", "budget", "expire-after", "second-reviewer", "block-on", "source"}
+_SOURCE_KEYS = {"name", "path", "git", "ref"}
+DEFAULT_AGENTS = ("agents-md", "claude")
+_SOURCE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}\Z")
+_DURATION = re.compile(r"(\d{1,4})\s*([dwmy])\Z")
+_DAYS = {"d": 1, "w": 7, "m": 30, "y": 365}
 
 
 class ConfigError(ValueError):
@@ -52,6 +72,26 @@ class Ignore:
         return any(fnmatch.fnmatch(f.path, g) for g in self.paths)
 
 
+@dataclass(frozen=True)
+class Source:
+    """Memory shared from another repository: a local directory or a git URL pinned to a ref."""
+
+    name: str
+    path: str = ""
+    git: str = ""
+    ref: str = ""
+
+
+@dataclass
+class MemoryConfig:
+    agents: tuple[str, ...] = DEFAULT_AGENTS
+    budget: int = 2500
+    expire_after: int | None = None  # days
+    second_reviewer: bool = False
+    block_on: Severity | None = Severity.HIGH
+    sources: list[Source] = field(default_factory=list)
+
+
 @dataclass
 class Config:
     source: str | None = None
@@ -63,6 +103,7 @@ class Config:
     severity: dict[str, Severity] = field(default_factory=dict)
     ignores: list[Ignore] = field(default_factory=list)
     baseline: str | None = None
+    memory: MemoryConfig = field(default_factory=MemoryConfig)
 
 
 def parse_level(value: Any, where: str) -> Severity | None:
@@ -92,6 +133,66 @@ def _str_list(value: Any, where: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
         raise ConfigError(f"{where}: expected a list of strings")
     return list(value)
+
+
+def parse_duration(value: Any, where: str) -> int:
+    """'90d', '26w', '6m' or '1y' as a number of days."""
+    m = _DURATION.match(value.strip().lower()) if isinstance(value, str) else None
+    if not m or int(m.group(1)) == 0:
+        raise ConfigError(f"{where}: expected a duration such as '90d', '26w', '6m' or '1y'")
+    return int(m.group(1)) * _DAYS[m.group(2)]
+
+
+def _memory(data: Any, source: str) -> MemoryConfig:
+    where = f"{source}: [memory]"
+    if not isinstance(data, dict):
+        raise ConfigError(f"{where} must be a table")
+    unknown = sorted(set(data) - _MEMORY_KEYS)
+    if unknown:
+        raise ConfigError(f"{where}: unknown key(s) {', '.join(unknown)}; allowed: {', '.join(sorted(_MEMORY_KEYS))}")
+    mem = MemoryConfig()
+    if "agents" in data:
+        agents = _str_list(data["agents"], f"{where} agents")
+        bad = sorted(set(agents) - set(AGENT_IDS))
+        if bad:
+            raise ConfigError(f"{where} agents: unknown agent(s) {', '.join(bad)}; use: {', '.join(AGENT_IDS)}")
+        mem.agents = tuple(dict.fromkeys(agents))
+    if "budget" in data:
+        budget = data["budget"]
+        if isinstance(budget, bool) or not isinstance(budget, int) or not 100 <= budget <= 1_000_000:
+            raise ConfigError(f"{where} budget: expected a number of tokens between 100 and 1000000")
+        mem.budget = budget
+    if "expire-after" in data:
+        mem.expire_after = parse_duration(data["expire-after"], f"{where} expire-after")
+    if "second-reviewer" in data:
+        if not isinstance(data["second-reviewer"], bool):
+            raise ConfigError(f"{where} second-reviewer: expected true or false")
+        mem.second_reviewer = data["second-reviewer"]
+    if "block-on" in data:
+        mem.block_on = parse_level(data["block-on"], f"{where} block-on")
+    sources = data.get("source", [])
+    if not isinstance(sources, list):
+        raise ConfigError(f"{source}: use [[memory.source]] tables")
+    for i, entry in enumerate(sources, 1):
+        at = f"{source}: [[memory.source]] #{i}"
+        if not isinstance(entry, dict):
+            raise ConfigError(f"{at}: expected a table")
+        bad = sorted(set(entry) - _SOURCE_KEYS)
+        if bad:
+            raise ConfigError(f"{at}: unknown key(s) {', '.join(bad)}")
+        if not all(isinstance(v, str) for v in entry.values()):
+            raise ConfigError(f"{at}: every value must be a string")
+        name = entry.get("name", "")
+        if not _SOURCE_NAME.match(name):
+            raise ConfigError(f"{at}: 'name' is required: lower-case letters, digits, '_' or '-'")
+        if any(s.name == name for s in mem.sources):
+            raise ConfigError(f"{at}: the name '{name}' is used twice")
+        if bool(entry.get("path")) == bool(entry.get("git")):
+            raise ConfigError(f"{at}: set exactly one of 'path' (a directory) or 'git' (a repository URL)")
+        if entry.get("ref") and not entry.get("git"):
+            raise ConfigError(f"{at}: 'ref' only applies to a 'git' source")
+        mem.sources.append(Source(name, entry.get("path", ""), entry.get("git", ""), entry.get("ref", "")))
+    return mem
 
 
 def from_dict(data: dict[str, Any], source: str) -> Config:
@@ -140,6 +241,8 @@ def from_dict(data: dict[str, Any], source: str) -> Config:
             raise ConfigError(f"{where}: 'reason' is required so reviewers know why")
         rules = parse_rule_ids(entry["rules"], f"{where}: rules") if "rules" in entry else frozenset()
         cfg.ignores.append(Ignore(rules, tuple(paths), reason))
+    if "memory" in data:
+        cfg.memory = _memory(data["memory"], source)
     return cfg
 
 
@@ -157,20 +260,23 @@ def load(explicit: str | None = None, cwd: Path | None = None) -> Config:
                 raise ConfigError(f"{path}: no [tool.memscan] table")
             return from_dict(section, f"{path} [tool.memscan]")
         return from_dict(data, str(path))
+    # The default config comes from the tree being scanned: never follow it out of that tree.
     own = cwd / CONFIG_NAME
     if own.is_file():
-        return from_dict(_read_toml(own), CONFIG_NAME)
+        return from_dict(_read_toml(own, confine_to=cwd), CONFIG_NAME)
     pyproject = cwd / "pyproject.toml"
     if pyproject.is_file():
-        section = _read_toml(pyproject).get("tool", {}).get("memscan")
+        section = _read_toml(pyproject, confine_to=cwd).get("tool", {}).get("memscan")
         if isinstance(section, dict):
             return from_dict(section, "pyproject.toml [tool.memscan]")
     return Config()
 
 
-def _read_toml(path: Path) -> dict[str, Any]:
+def _read_toml(path: Path, confine_to: Path | None = None) -> dict[str, Any]:
     try:
-        raw = read_regular_file(path, 1024 * 1024, confine_to=Path.cwd() if not Path(path).is_absolute() else None)
+        if confine_to is None and not Path(path).is_absolute():
+            confine_to = Path.cwd()
+        raw = read_regular_file(path, 1024 * 1024, confine_to=confine_to)
         return tomllib.loads(raw.decode("utf-8"))
     except (OSError, ValueError, UnicodeDecodeError, RecursionError) as e:
         raise ConfigError(f"{path}: {e}") from None
