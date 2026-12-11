@@ -140,6 +140,7 @@ def _own_files(
     entries: list[Entry],
     directory: str,
     ext: str,
+    *,
     always_front: str,
     scoped_front: Callable[[tuple[str, ...]], str],
 ) -> list[Output]:
@@ -164,7 +165,7 @@ def _paths_front(scope: tuple[str, ...]) -> str:
 
 
 def _claude(entries: list[Entry], root: Path) -> list[Output]:
-    return _own_files("claude", entries, ".claude/rules", ".md", "", _paths_front)
+    return _own_files("claude", entries, ".claude/rules", ".md", always_front="", scoped_front=_paths_front)
 
 
 def _cursor(entries: list[Entry], root: Path) -> list[Output]:
@@ -179,14 +180,17 @@ def _cursor(entries: list[Entry], root: Path) -> list[Output]:
             ]
         )
 
-    return _own_files("cursor", entries, ".cursor/rules", ".mdc", always, scoped)
+    return _own_files("cursor", entries, ".cursor/rules", ".mdc", always_front=always, scoped_front=scoped)
 
 
 def _copilot(entries: list[Entry], root: Path) -> list[Output]:
     def scoped(scope: tuple[str, ...]) -> str:
         return _front([f"applyTo: {_quoted(','.join(scope))}"])
 
-    return _own_files("copilot", entries, ".github/instructions", ".instructions.md", scoped(("**",)), scoped)
+    everywhere = scoped(("**",))
+    return _own_files(
+        "copilot", entries, ".github/instructions", ".instructions.md", always_front=everywhere, scoped_front=scoped
+    )
 
 
 def _windsurf(entries: list[Entry], root: Path) -> list[Output]:
@@ -215,11 +219,12 @@ def _kiro(entries: list[Entry], root: Path) -> list[Output]:
     def scoped(scope: tuple[str, ...]) -> str:
         return _front(["inclusion: fileMatch", f"fileMatchPattern: [{', '.join(_quoted(g) for g in scope)}]"])
 
-    return _own_files("kiro", entries, ".kiro/steering", ".md", _front(["inclusion: always"]), scoped)
+    always = _front(["inclusion: always"])
+    return _own_files("kiro", entries, ".kiro/steering", ".md", always_front=always, scoped_front=scoped)
 
 
 def _cline(entries: list[Entry], root: Path) -> list[Output]:
-    return _own_files("cline", entries, ".clinerules", ".md", "", _paths_front)
+    return _own_files("cline", entries, ".clinerules", ".md", always_front="", scoped_front=_paths_front)
 
 
 def _scope_dir(scope: tuple[str, ...], root: Path) -> str | None:

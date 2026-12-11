@@ -21,7 +21,9 @@ INBOX_MAX_AGE_DAYS = 30
 MIN_LINE = 20  # shorter lines are too common to attribute to one memory
 
 
-def _finding(rule: str, path: str, line: int, message: str, evidence: str, severity: Severity | None = None) -> Finding:
+def _finding(
+    rule: str, path: str, line: int, message: str, evidence: str, *, severity: Severity | None = None
+) -> Finding:
     r = RULES[rule]
     return Finding(r, path, max(line, 1), 1, message, severity or r.severity, "", evidence)
 
@@ -84,7 +86,8 @@ def check(store: Store, files: list[AgentFile]) -> tuple[list[Finding], list[str
     for e in everything:
         for p in e.problems[:5]:
             sev = Severity.MEDIUM if e.state == "proposed" else None  # a broken proposal is not loaded
-            out.append(_finding("MS801", shown[id(e)], p.line, visible(p.message, 300), f"invalid:{p.message}", sev))
+            message = visible(p.message, 300)
+            out.append(_finding("MS801", shown[id(e)], p.line, message, f"invalid:{p.message}", severity=sev))
     for e in store.approved:
         if e.problems:
             continue
@@ -137,7 +140,9 @@ def check(store: Store, files: list[AgentFile]) -> tuple[list[Finding], list[str
     # Health of what is loaded.
     active = store.renderable()
     report = health.audit(health_items(active, shown), root=store.root, today=today().isoformat())
-    out.extend(_finding(i.rule, i.item.where, i.item.line, i.message, i.evidence, i.severity) for i in report.issues)
+    out.extend(
+        _finding(i.rule, i.item.where, i.item.line, i.message, i.evidence, severity=i.severity) for i in report.issues
+    )
 
     budget = store.settings.budget
     first_path = {o.agent: o.path for o in reversed(outputs) if not o.scope}
@@ -234,7 +239,7 @@ def _leaked(store: Store, files: list[AgentFile], outputs: list[render.Output]) 
                 n,
                 f"This line {why}, yet agents load it from here",
                 f"leak:{fingerprint(raw)}",
-                Severity.HIGH if dismissed else None,
+                severity=Severity.HIGH if dismissed else None,
             )
             finding.snippet = snippet(f.text, lines.bounds(n)[0], lines)
             out.append(finding)
