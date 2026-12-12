@@ -184,3 +184,97 @@ jobs:
             code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8765$path")
             echo "$path $code"; [ "$code" = 200 ] || exit 1
           done
+
+  images:
+    # Both container images are built and run the way an operator runs them, and the website's one-command
+    # deployment is brought up behind Caddy. Nothing is pushed anywhere.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the Team server's image
+        run: docker build -f team/Dockerfile -t memscan-team:ci .
+      - name: Run the Team server, sign in to it, and stop it
+        run: |
+          healthy() {
+            for _ in $(seq 1 40); do
+              [ "$(docker inspect -f '{{.State.Health.Status}}' "$1")" = healthy ] && return 0
+              sleep 1
+            done
+            docker logs "$1"
+            echo "::error::$1 did not become healthy"
+            return 1
+          }
+          conf="$RUNNER_TEMP/team.toml"
+          printf 'base_url = "http://127.0.0.1:8770"\nhost = "0.0.0.0"\nport = 8770\ndata = "/data"\n' > "$conf"
+          team() { docker exec team memscan-team --config /etc/memscan-team/team.toml "$@"; }
+          docker run -d --name team -p 127.0.0.1:8770:8770 --health-interval 2s \
+            -v "$conf:/etc/memscan-team/team.toml:ro" -v team-data:/data memscan-team:ci
+          healthy team
+          [ "$(docker exec team id -un)" = nobody ]
+          key=$(team user add ada@example.com --role admin | tail -n 1)
+          case "$key" in mst_u_*) ;; *) echo "::error::no sign-in key was printed"; exit 1 ;; esac
+          echo "::add-mask::$key"
+          curl -fs http://127.0.0.1:8770/ | grep -q "<title>memscan Team</title>"
+          curl -fs -H "Authorization: Bearer $key" http://127.0.0.1:8770/api/v1/whoami | grep -q '"role": "admin"'
+          team repo add acme/web | grep -q mst_r_
+          docker stop -t 20 team
+          [ "$(docker inspect -f '{{.State.ExitCode}}' team)" = 0 ] || { docker logs team; exit 1; }
+          # What it stored outlives the container.
+          docker run --rm -v "$conf:/etc/memscan-team/team.toml:ro" -v team-data:/data memscan-team:ci user list \
+            | grep -q ada@example.com
+      - name: Build the website's image for an address of its own
+        run: |
+          docker build -f site/Dockerfile -t memscan-site:ci \
+            --build-arg SITE_URL=https://memscan.example --build-arg SITE_CONTACT=hello@memscan.example .
+      - name: Run the website, sign up, and stop it
+        run: |
+          docker run -d --name site -p 127.0.0.1:8080:8080 --health-interval 2s -v site-data:/data memscan-site:ci
+          for _ in $(seq 1 40); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' site)" = healthy ] && break
+            sleep 1
+          done
+          [ "$(docker inspect -f '{{.State.Health.Status}}' site)" = healthy ] || { docker logs site; exit 1; }
+          [ "$(docker exec site id -un)" = nobody ]
+          for path in / /docs/ /commands/ /rules/ /privacy/ /api/health /pyodide/pyodide.mjs /py/memscan.json; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8080$path")
+            echo "$path $code"; [ "$code" = 200 ] || exit 1
+          done
+          # The address and the contact given to the build are the ones in the pages.
+          curl -fs http://127.0.0.1:8080/ | grep -q "https://memscan.example"
+          curl -fs http://127.0.0.1:8080/.well-known/security.txt | grep -q "hello@memscan.example"
+          code=$(curl -s -o /dev/null -w "%{http_code}" -H "Content-Type: application/json" \
+            -d '{"email": "someone@example.com"}' http://127.0.0.1:8080/api/waitlist)
+          [ "$code" = 201 ] || { echo "::error::signing up answered $code"; exit 1; }
+          docker exec site python -P site/server.py export | grep -q someone@example.com
+          docker exec site test -s /data/logs/access.log
+          docker stop -t 20 site
+          [ "$(docker inspect -f '{{.State.ExitCode}}' site)" = 0 ] || { docker logs site; exit 1; }
+      - name: Bring the one-command deployment up behind Caddy
+        env:
+          SITE_DOMAIN: memscan.localhost # Caddy makes its own certificate for a .localhost name
+          SITE_CONTACT: hello@memscan.example
+        run: |
+          compose() { docker compose -f site/deploy/compose.yml "$@"; }
+          if env -u SITE_DOMAIN docker compose -f site/deploy/compose.yml config -q 2>/dev/null; then
+            echo "::error::the deployment should refuse to start without a domain"; exit 1
+          fi
+          compose config -q
+          compose up -d --build
+          at() { curl -ksS --resolve memscan.localhost:443:127.0.0.1 --resolve memscan.localhost:80:127.0.0.1 "$@"; }
+          for _ in $(seq 1 60); do
+            at -o /dev/null https://memscan.localhost/api/health 2>/dev/null && break
+            sleep 1
+          done
+          at -f https://memscan.localhost/api/health || { compose logs; exit 1; }
+          at -f https://memscan.localhost/ | grep -q "https://memscan.localhost"
+          code=$(at -o /dev/null -w "%{http_code}" http://memscan.localhost/)
+          [ "$code" = 308 ] || { echo "::error::http answered $code, not a redirect to https"; exit 1; }
+          # The signup reaches the site through the proxy, and is in the volume the deployment names.
+          code=$(at -o /dev/null -w "%{http_code}" -H "Content-Type: application/json" \
+            -d '{"email": "proxied@example.com"}' https://memscan.localhost/api/waitlist)
+          [ "$code" = 201 ] || { echo "::error::signing up through the proxy answered $code"; compose logs; exit 1; }
+          compose exec -T site python -P site/server.py export | grep -q proxied@example.com
+          compose down -v
