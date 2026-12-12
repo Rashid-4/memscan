@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import signal
+import socketserver
 import sqlite3
 import sys
 import threading
@@ -330,6 +331,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
     do_DELETE = do_PATCH = do_PUT
 
 
+class _Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        # http.server looks up this machine's full name here. Nothing uses it, and where reverse DNS is
+        # slow (some Macs, many CI runners) the lookup holds up the start for twenty seconds or more.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), int(self.server_address[1])
+
+
 def make_server(
     host: str, port: int, dist: Path, db: Path, trust_proxy: bool = False
 ) -> http.server.ThreadingHTTPServer:
@@ -347,9 +358,7 @@ def make_server(
             "trust_proxy": trust_proxy,
         },
     )
-    server = http.server.ThreadingHTTPServer((host, port), handler)
-    server.daemon_threads = True
-    return server
+    return _Server((host, port), handler)
 
 
 def main(argv: list[str] | None = None) -> int:

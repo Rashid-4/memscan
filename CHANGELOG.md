@@ -28,6 +28,7 @@ Fixes from an end-to-end audit of 0.2.0 by three independent testers (the comman
 - `memory_search` over MCP returns memory scoped to a path too, saying where it applies.
 - `memscan pull` removes shared memory whose source is no longer configured. `memscan capture --from` an export restores scope, agents, tags, expiry and type from JSON, and type and path scope from Markdown.
 - A file that should be cleared is reported once (MS804), not twice. Ids match in any case; ids given together with `--all` or `--expired` are an error; `memscan review` asks again on an answer it does not know; `memscan console --no-open` prints its address when the output is piped.
+- `memscan console`, the Team server and the website's server no longer look up the machine's full host name when they start. Where reverse DNS is slow (some Macs, many CI runners) that held the start up for twenty seconds or more before an address was printed.
 - Every option of every command has help text, and a test keeps it so.
 
 ### Team server

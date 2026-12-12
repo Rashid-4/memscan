@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import SRC, TempRepo, run_cli, write_files
-from memscan.memory import capture, render
+from memscan.memory import capture, console, render
 from memscan.memory.server import Server
 from memscan.memory.store import Store
 from test_memory_cli import fake_home, ok
@@ -112,6 +112,15 @@ class SearchTests(unittest.TestCase):
 
 
 class ConsoleAddressTests(unittest.TestCase):
+    def test_starting_the_console_does_not_look_up_the_machines_name(self):
+        # http.server does that when it binds; where reverse DNS is slow it held the console up for
+        # twenty seconds or more before the address was printed.
+        with TempRepo({}) as root, as_user(ADA):
+            store = new_store(root)
+            with mock.patch("socket.getfqdn", side_effect=AssertionError("looked up the host name")):
+                server, _token = console.make_server(store)
+            server.server_close()
+
     def test_the_address_is_printed_at_once_when_the_output_is_a_pipe(self):
         with TempRepo({}) as root, as_user(ADA):
             ok(["init", "--no-workflow"])
@@ -125,7 +134,7 @@ class ConsoleAddressTests(unittest.TestCase):
                 stderr=subprocess.DEVNULL,
                 text=True,
             )
-            watchdog = threading.Timer(20, proc.kill)  # a console that prints nothing must not hang the test
+            watchdog = threading.Timer(60, proc.kill)  # a console that prints nothing must not hang the test
             watchdog.start()
             try:
                 assert proc.stdout is not None

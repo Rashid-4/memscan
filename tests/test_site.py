@@ -15,6 +15,7 @@ import threading
 import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import helpers
 from memscan import cli
@@ -293,6 +294,12 @@ class ServerTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             srv.RequestHandlerClass.store.close()
+
+    def test_starting_the_server_does_not_look_up_the_machines_name(self):
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("looked up the host name")):
+            srv = server.make_server("127.0.0.1", 0, self.dist, self.tmp / "quick.sqlite3")
+        srv.server_close()
+        srv.RequestHandlerClass.store.close()
 
     def test_a_signup_can_be_deleted_on_request(self):
         db = self.tmp / "delete.sqlite3"

@@ -102,10 +102,12 @@ jobs:
           python -m build --no-isolation --wheel --outdir /tmp/team-dist team
           /tmp/venv/bin/pip install --no-deps /tmp/team-dist/*.whl
           cd "$(mktemp -d)"
+          printf 'data = "data"\n' > team.toml
           /tmp/venv/bin/memscan-team --version
-          /tmp/venv/bin/memscan-team user add ci@example.com --role admin > /dev/null
-          /tmp/venv/bin/memscan-team repo add acme/web > /dev/null
-          /tmp/venv/bin/memscan-team audit | grep -q repo.connected
+          /tmp/venv/bin/memscan-team --config team.toml user add ci@example.com --role admin > /dev/null
+          /tmp/venv/bin/memscan-team --config team.toml repo add acme/web > /dev/null
+          /tmp/venv/bin/memscan-team --config team.toml user list | grep -q ci@example.com
+          /tmp/venv/bin/memscan-team --config team.toml audit | grep -q repo.connected
           /tmp/venv/bin/python -c "from memscan_team import server; [server.asset(n[0]) for n in server.ASSETS.values()]"
 
   action:

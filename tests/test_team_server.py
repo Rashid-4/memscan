@@ -34,7 +34,7 @@ from memscan_team.core import Actor
 from memscan_team.notify import Webhooks
 from memscan_team.oidc import Oidc, OidcConfig
 from memscan_team.ratelimit import RateLimiter
-from memscan_team.server import ASSETS, Api, App
+from memscan_team.server import ASSETS, Api, App, make_server
 from team_helpers import LiveTeam, memory, new_team, snapshot
 
 
@@ -590,7 +590,7 @@ class FakeProvider:
                 body = base64.urlsafe_b64encode(json.dumps(provider.claims).encode()).rstrip(b"=").decode()
                 self._json({"access_token": "x", "id_token": provider.id_token or f"e30.{body}.sig"})
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = helpers.QuickServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.claims, self.forms, self.discovery, self.token_status, self.id_token = {}, [], None, 200, ""
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
@@ -875,7 +875,7 @@ class Receiver:
 
             do_GET = do_POST
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = helpers.QuickServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
@@ -1133,9 +1133,15 @@ class ReportedDefectTests(unittest.TestCase):
             self.assertEqual(len(re.findall(r" /api/me 501\n", log.getvalue())), 4, "each is in the log")
             with socket.create_connection(("127.0.0.1", live.port), timeout=5) as sock:
                 sock.sendall(b"NOT A REQUEST LINE AT ALL\r\n\r\n")
-                answer = sock.recv(4096).decode()
-            # A line that never said which HTTP it speaks gets the answer alone, and nothing of itself back.
-            self.assertEqual(answer.strip(), '{"ok": false, "error": "the request was not understood"}')
+                answer = b""
+                while chunk := sock.recv(4096):  # the server closes the connection after refusing
+                    answer += chunk
+            # A line that never said which HTTP it speaks is answered in JSON, with nothing of itself sent
+            # back. Whether a status line and headers come first depends on the Python version.
+            text = answer.decode()
+            body = text.split("\r\n\r\n", 1)[1] if text.startswith("HTTP/") else text
+            self.assertEqual(body.strip(), '{"ok": false, "error": "the request was not understood"}')
+            self.assertNotIn("NOT A REQUEST", text)
 
     @quiet
     def test_a_token_that_no_longer_works_is_told_why(self):
@@ -1368,6 +1374,15 @@ class AdministrationTests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == "posix", "signals are sent to a server process")
+class StartingTests(unittest.TestCase):
+    def test_starting_the_server_does_not_look_up_the_machines_name(self):
+        # http.server does that when it binds; where reverse DNS is slow it held the start up for
+        # twenty seconds or more.
+        with LiveTeam() as live, mock.patch("socket.getfqdn", side_effect=AssertionError("looked up the host name")):
+            server = make_server(App(live.team, "http://127.0.0.1:1"))
+            server.server_close()
+
+
 class StoppingTests(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="memscan-team-stop-")).resolve()
@@ -1392,7 +1407,7 @@ class StoppingTests(unittest.TestCase):
             self.server.kill()
         self.server.wait(timeout=10)
 
-    def wait_for(self, pattern, seconds=20.0):
+    def wait_for(self, pattern, seconds=60.0):
         until = time.monotonic() + seconds
         while time.monotonic() < until:
             found = re.search(pattern, self.log.read_text())

@@ -24,6 +24,7 @@ import json
 import re
 import signal
 import socket
+import socketserver
 import sys
 import threading
 import time
@@ -796,6 +797,12 @@ class _Server(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     address_family = socket.AF_INET
     request_queue_size = 64
+
+    def server_bind(self) -> None:
+        # http.server looks up this machine's full name here. Nothing uses it, and where reverse DNS is
+        # slow (some Macs, many CI runners) the lookup holds up the start for twenty seconds or more.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), int(self.server_address[1])
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         # Before the address is bound: if that fails, the base class closes the server at once.

@@ -19,6 +19,7 @@ import http.server
 import json
 import secrets
 import socket
+import socketserver
 import sys
 import threading
 import webbrowser
@@ -268,6 +269,12 @@ class _Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     address_family = socket.AF_INET
+
+    def server_bind(self) -> None:
+        # http.server looks up this machine's full name here. Nothing uses it, and where reverse DNS is
+        # slow (some Macs, many CI runners) the lookup holds up the start for twenty seconds or more.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), int(self.server_address[1])
 
 
 def make_server(store: Store, port: int = 0) -> tuple[_Server, str]:

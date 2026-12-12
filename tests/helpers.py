@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import contextlib
+import http.server
 import io
 import json
 import os
 import shutil
+import socketserver
 import sys
 import tempfile
 import unittest
@@ -19,6 +21,17 @@ for _path in (str(SRC.parent / "team"), str(SRC)):
 from memscan.cli import main
 from memscan.discovery import discover
 from memscan.engine import scan_files
+
+
+class QuickServer(http.server.ThreadingHTTPServer):
+    """A threading HTTP server for tests that starts at once: http.server looks up the machine's full name
+    when it binds, which takes many seconds on some CI runners."""
+
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), int(self.server_address[1])
 
 
 def needs(*parts: str) -> None:

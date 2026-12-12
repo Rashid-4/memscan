@@ -9,7 +9,7 @@ import threading
 import time
 import unittest
 
-from helpers import TempRepo, run_cli, tag, write_files
+from helpers import QuickServer, TempRepo, run_cli, tag, write_files
 from memscan import inspect_mcp
 
 # A minimal stdio MCP server. Behaviour is chosen with FAKE_MCP_MODE; it writes a marker file when it starts so
@@ -273,7 +273,7 @@ class _McpHandler(http.server.BaseHTTPRequestHandler):
 class HttpTests(unittest.TestCase):
     def serve(self, **attrs):
         handler = type("H", (_McpHandler,), {"legacy_queues": {}, **attrs})
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        srv = QuickServer(("127.0.0.1", 0), handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
