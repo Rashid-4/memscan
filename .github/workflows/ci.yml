@@ -256,8 +256,7 @@ jobs:
         run: |
           sudo mkdir -p /tmp/railway-data
           docker run -d --name railway -p 127.0.0.1:8081:3000 -e PORT=3000 --user 0 \
-            -v /tmp/railway-data:/data memscan-site:ci \
-            python -P site/server.py --host 0.0.0.0 --client-ip-header X-Real-IP
+            -e MEMSCAN_SITE_CLIENT_IP_HEADER=X-Real-IP -v /tmp/railway-data:/data memscan-site:ci
           for _ in $(seq 1 40); do
             curl -fs -o /dev/null http://127.0.0.1:8081/api/health && break
             sleep 1
@@ -270,6 +269,7 @@ jobs:
           # The visitor is whoever the proxy's header names, so each one has a signup limit of their own.
           signup() {
             curl -s -o /dev/null -w "%{http_code}" -H "Content-Type: application/json" -H "X-Real-IP: $1" \
+              -H "X-Forwarded-For: 198.51.100.$RANDOM, 198.51.100.9" \
               -d "{\"email\": \"$2\"}" http://127.0.0.1:8081/api/waitlist
           }
           for n in 1 2 3 4 5; do

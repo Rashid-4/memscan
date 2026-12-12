@@ -503,6 +503,19 @@ class ServerTests(unittest.TestCase):
             srv.RequestHandlerClass.limiter = server.RateLimiter(limit=1)
             forwarded = [[one, ("X-Forwarded-For", "192.0.2.1")], [one, ("X-Forwarded-For", "192.0.2.2")]]
             self.assertEqual(self.signups(port, forwarded), [201, 429])
+            # Told about both, as the image is on Railway, the header set for the purpose wins.
+            srv.RequestHandlerClass.trust_proxy = True
+            srv.RequestHandlerClass.limiter = server.RateLimiter(limit=1)
+            both = [
+                [one, ("X-Forwarded-For", "192.0.2.1, 192.0.2.50")],
+                [one, ("X-Forwarded-For", "192.0.2.2, 192.0.2.51")],
+            ]
+            self.assertEqual(self.signups(port, both), [201, 429])
+            # Without it, the last X-Forwarded-For entry is still what decides.
+            srv.RequestHandlerClass.limiter = server.RateLimiter(limit=1)
+            only = [[("X-Forwarded-For", "192.0.2.1, 192.0.2.60")], [("X-Forwarded-For", "192.0.2.2, 192.0.2.60")]]
+            self.assertEqual(self.signups(port, only), [201, 429])
+            srv.RequestHandlerClass.trust_proxy = False
             # Something that is not an address is never taken for one: it is the connection's own, twice.
             srv.RequestHandlerClass.limiter = server.RateLimiter(limit=1)
             junk = [[("X-Real-IP", "not-an-address")], [("X-Real-IP", "203.0.113.7, 203.0.113.8")]]
@@ -761,19 +774,28 @@ class DeploymentTests(unittest.TestCase):
 
     def test_the_railway_settings_match_the_server_and_the_image(self):
         repo = SITE.parent
-        settings = tomllib.loads((repo / "railway.toml").read_text(encoding="utf-8"))
+        text = (repo / "railway.toml").read_text(encoding="utf-8")
+        settings = tomllib.loads(text)
         docker = (SITE / "Dockerfile").read_text(encoding="utf-8")
+        readme = (repo / "README.md").read_text(encoding="utf-8")
         build_, deploy = settings["build"], settings["deploy"]
         self.assertEqual(build_["builder"], "DOCKERFILE")
         self.assertTrue((repo / build_["dockerfilePath"]).is_file())
-        # The command it starts is one the server accepts, and it reads the header Railway sets.
-        command = deploy["startCommand"].split()
-        self.assertEqual(command[:3], ["python", "-P", "site/server.py"])
-        args = server.parser().parse_args(command[3:])
-        self.assertEqual((args.command, args.host, args.client_ip_header), ("serve", "0.0.0.0", "X-Real-IP"))
-        self.assertFalse(args.trust_proxy, "one header names the visitor there, not X-Forwarded-For")
-        self.assertRegex(args.client_ip_header, server.HEADER_NAME)
         self.assertEqual(deploy["healthcheckPath"], "/api/health")
+        # The image starts itself. A start command in this file was not applied when the site was first
+        # deployed, so nothing may depend on one: what Railway needs is said with variables instead.
+        self.assertNotIn("startCommand", deploy)
+        for variable in ("RAILWAY_RUN_UID=0", "MEMSCAN_SITE_CLIENT_IP_HEADER=X-Real-IP", "PORT=8080"):
+            self.assertIn(variable, text, "explained beside the settings")
+            self.assertIn(variable, readme, "and in the commands people copy")
+        # Each of them is something the server or the image reads.
+        with mock.patch.dict(os.environ, {"MEMSCAN_SITE_CLIENT_IP_HEADER": "X-Real-IP", "PORT": "8080"}):
+            args = server.parser().parse_args(["--host", "0.0.0.0", "--trust-proxy"])  # the image's own command
+        self.assertEqual((args.client_ip_header, args.port, args.trust_proxy), ("X-Real-IP", 8080, True))
+        self.assertRegex(args.client_ip_header, server.HEADER_NAME)
+        self.assertIn('CMD ["python", "-P", "site/server.py", "--host", "0.0.0.0", "--trust-proxy"]', docker)
+        self.assertIn("MEMSCAN_SITE_RUN_AS=nobody", docker)
+        self.assertIn("\nUSER nobody\n", docker, "unprivileged everywhere a platform does not say otherwise")
         # Everything the image is built from starts a deployment when it changes.
         watched = build_["watchPatterns"]
         copied = {line.split()[1] for line in docker.splitlines() if line.startswith("COPY ") and "--from" not in line}
@@ -781,12 +803,6 @@ class DeploymentTests(unittest.TestCase):
             top = "/" + source.split("/")[0]
             self.assertTrue(top in watched or top + "/**" in watched, f"{source} is not watched")
         self.assertIn("/railway.toml", watched)
-        # Railway mounts its volume as root. The image says who to become, and still starts unprivileged
-        # everywhere else.
-        self.assertIn("MEMSCAN_SITE_RUN_AS=nobody", docker)
-        self.assertIn("\nUSER nobody\n", docker)
-        self.assertIn("RAILWAY_RUN_UID=0", (repo / "railway.toml").read_text(encoding="utf-8"))
-        self.assertIn("RAILWAY_RUN_UID=0", (repo / "README.md").read_text(encoding="utf-8"))
 
     def test_the_one_command_deployment_is_wired_together(self):
         compose = (SITE / "deploy" / "compose.yml").read_text(encoding="utf-8")

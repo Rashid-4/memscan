@@ -561,16 +561,17 @@ python3 -P site/server.py delete someone@example.com   # remove one signup, for 
   ```
 
   That builds the site for that address, runs it with its signup server, and puts Caddy in front, which obtains and renews the HTTPS certificate by itself. Signups and the request log are kept in a volume; `docker compose -f site/deploy/compose.yml exec site python -P site/server.py export` prints the signups as CSV.
-- **Deploying on Railway.** [`railway.toml`](https://github.com/Rashid-4/memscan/blob/main/railway.toml) holds the settings: Railway builds `site/Dockerfile`, checks `/api/health`, and deploys again only when the site's sources change. Make a service from the repository, then give it two things the file cannot hold: a volume mounted at `/data` (signups and the request log) and the variable `RAILWAY_RUN_UID=0`. Railway mounts volumes as root, so the server starts as root to reach the volume, hands its files to an unprivileged user and stops being root before it serves anything. Add your domain to the service and create the DNS records Railway shows; for a root domain your DNS provider has to support CNAME flattening or ALIAS records.
+- **Deploying on Railway.** [`railway.toml`](https://github.com/Rashid-4/memscan/blob/main/railway.toml) holds the build settings: Railway builds `site/Dockerfile` and deploys again only when the site's sources change. Make a service from the repository and give it what the file cannot hold: a volume mounted at `/data` (signups and the request log) and three variables.
 
   ```bash
-  railway init --name memscan-site
-  railway add --service site --repo OWNER/memscan --variables RAILWAY_RUN_UID=0
-  railway volume add --service site --mount-path /data
-  railway domain example.com --service site
+  railway init --name memscan
+  railway add --service site --repo OWNER/memscan --variables RAILWAY_RUN_UID=0 --variables MEMSCAN_SITE_CLIENT_IP_HEADER=X-Real-IP --variables PORT=8080
+  railway service link site
+  railway volume add --mount-path /data
+  railway domain example.com --port 8080
   ```
 
-  Set `SITE_URL` and `SITE_CONTACT` as variables on the service to build the pages for your own address. `railway ssh`, then `python -P site/server.py export`, prints the signups.
+  `RAILWAY_RUN_UID=0` is there because Railway mounts volumes as root: the server starts as root to reach the volume, hands its files to an unprivileged user and stops being root before it serves anything. `MEMSCAN_SITE_CLIENT_IP_HEADER=X-Real-IP` names the header Railway's edge puts the visitor's address in (and overwrites if a visitor sends it); without it the server sees one of Railway's own proxies and every visitor shares one signup limit. Add your domain to the service and create the DNS records Railway shows; for a root domain your DNS provider has to support CNAME flattening or ALIAS records. Set `SITE_URL` and `SITE_CONTACT` as variables to build the pages for your own address. `railway ssh`, then `python -P site/server.py export`, prints the signups.
 - **One address.** The server redirects the site's other name to the one its pages call canonical: `www.example.com` to `example.com`, or the reverse if the site is built for the `www` name. Point both names at it.
 - **Deploying elsewhere.** `site/dist` is static and works on Netlify or Cloudflare Pages, which read `dist/_headers` for the security headers; point `waitlist_endpoint` at a backend there.
 - **Before launch.** Review `site/src/pages/privacy.html`, and make sure the contact address is a mailbox someone reads: it is where deletion requests and security reports go. The privacy page says request logs are kept for 30 days; the server does that itself when it writes them to a file (`--access-log`, which the image turns on), starting a new file each day and deleting the thirty-first.
