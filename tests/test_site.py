@@ -5,14 +5,18 @@ import gzip
 import html
 import http.client
 import io
+import itertools
 import json
 import os
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import unicodedata
 import unittest
 from pathlib import Path
@@ -62,6 +66,154 @@ class SiteBuildTests(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 self.assertTrue((self.dist / name).is_file())
+
+    # ---- what search engines, link previews and devices read
+
+    INDEXED = {
+        "index.html": "/",
+        "docs/index.html": "/docs/",
+        "rules/index.html": "/rules/",
+        "commands/index.html": "/commands/",
+        "privacy/index.html": "/privacy/",
+    }
+
+    def head(self, name: str) -> str:
+        return self.page(name).split("</head>")[0]
+
+    def meta(self, name: str, key: str) -> str | None:
+        for tag in re.findall(r"<meta [^>]*>", self.head(name)):
+            if f'name="{key}"' in tag or f'property="{key}"' in tag:
+                return html.unescape(re.search(r'content="([^"]*)"', tag).group(1))
+        return None
+
+    def graph(self, name: str) -> list[dict]:
+        blocks = re.findall(r'<script type="application/ld\+json">(.*?)</script>', self.page(name), re.S)
+        self.assertEqual(len(blocks), 1, name)
+        data = json.loads(blocks[0])
+        self.assertEqual(data["@context"], "https://schema.org")
+        return data["@graph"]
+
+    def test_every_page_says_what_it_is_in_the_space_a_results_page_gives_it(self):
+        titles, descriptions = set(), set()
+        for name, path in self.INDEXED.items():
+            with self.subTest(page=name):
+                title = html.unescape(re.search(r"<title>(.*?)</title>", self.head(name)).group(1))
+                description = self.meta(name, "description")
+                self.assertLessEqual(len(title), 60, title)
+                self.assertIn("memscan", title)
+                self.assertTrue(70 <= len(description) <= 160, (len(description), description))
+                titles.add(title)
+                descriptions.add(description)
+                self.assertIn(f'<link rel="canonical" href="https://memscan.dev{path}">', self.head(name))
+                self.assertTrue(self.meta(name, "robots").startswith("index, follow"))
+                self.assertEqual(len(re.findall(r"<h1[\s>]", self.page(name))), 1, "one main heading")
+                # What a shared link shows: the same title and description, the page's own address, a picture.
+                self.assertEqual(self.meta(name, "og:title"), title)
+                self.assertEqual(self.meta(name, "og:description"), description)
+                self.assertEqual(self.meta(name, "og:url"), "https://memscan.dev" + path)
+                self.assertEqual(self.meta(name, "og:image"), "https://memscan.dev/assets/og.png")
+                self.assertTrue(self.meta(name, "og:image:alt"))
+                self.assertEqual(self.meta(name, "twitter:card"), "summary_large_image")
+        self.assertEqual((len(titles), len(descriptions)), (len(self.INDEXED),) * 2, "no two pages say the same")
+        # Pages that are not for search results say so, and are not in the sitemap.
+        self.assertEqual(self.meta("404.html", "robots"), "noindex")
+        self.assertEqual(self.meta("console-demo/index.html", "robots"), "noindex")
+        self.assertNotIn("application/ld+json", self.page("404.html"))
+        sitemap = self.page("sitemap.xml")
+        self.assertEqual(
+            re.findall(r"<loc>(.*?)</loc>", sitemap), ["https://memscan.dev" + p for p in self.INDEXED.values()]
+        )
+        self.assertEqual(len(re.findall(r"<lastmod>\d{4}-\d\d-\d\d</lastmod>", sitemap)), len(self.INDEXED))
+        robots = self.page("robots.txt")
+        self.assertIn("Sitemap: https://memscan.dev/sitemap.xml", robots)
+        self.assertIn("Disallow: /api/", robots)
+
+    def test_a_title_or_description_too_long_to_be_shown_whole_stops_the_build(self):
+        out = Path(tempfile.mkdtemp(prefix="memscan-seo-test-"))
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+        with mock.patch.object(build, "MAX_TITLE", 20), self.assertRaises(build.BuildError) as stopped:
+            build.build(out, with_runtime=False)
+        self.assertIn("a results page cuts them short", str(stopped.exception))
+
+    def test_the_structured_data_says_what_the_page_says_and_nothing_more(self):
+        home = {node["@type"]: node for node in self.graph("index.html")}
+        self.assertEqual(set(home), {"WebSite", "Organization", "SoftwareApplication", "FAQPage"})
+        app = home["SoftwareApplication"]
+        self.assertEqual(app["softwareVersion"], cli.__version__)
+        self.assertEqual(app["offers"], {"@type": "Offer", "price": "0", "priceCurrency": "USD"})
+        self.assertEqual(app["description"], self.meta("index.html", "description"))
+        self.assertIn("https://pypi.org/project/memscan-cli/", app["sameAs"])
+        # Every question on the page is in the data, word for word, and no other.
+        page = self.page("index.html")
+        faq = page[page.index('id="faq"') :]
+        faq = faq[: faq.index("</section>")]
+        asked = [html.unescape(re.sub(r"<[^>]+>", "", q)).strip() for q in re.findall(r"<summary>(.*?)</summary>", faq)]
+        self.assertGreaterEqual(len(asked), 8)
+        answers = home["FAQPage"]["mainEntity"]
+        self.assertEqual([q["name"] for q in answers], asked)
+        for q in answers:
+            text = q["acceptedAnswer"]["text"]
+            self.assertTrue(text and "<" not in text and "  " not in text, text[:80])
+        # Nothing is claimed that the site cannot show: there are no ratings or reviews to quote.
+        everything = "".join(json.dumps(self.graph(name)) for name in self.INDEXED)
+        for made_up in ("aggregateRating", "ratingValue", "reviewCount", '"review"'):
+            self.assertNotIn(made_up, everything)
+        for name, path in self.INDEXED.items():
+            if path == "/":
+                continue
+            with self.subTest(page=name):
+                nodes = {node["@type"]: node for node in self.graph(name)}
+                kind = "WebPage" if path == "/privacy/" else "TechArticle"
+                self.assertEqual(set(nodes), {"WebSite", "Organization", kind, "BreadcrumbList"})
+                self.assertEqual(nodes[kind]["url"], "https://memscan.dev" + path)
+                self.assertEqual(nodes[kind]["description"], self.meta(name, "description"))
+                self.assertRegex(nodes[kind]["dateModified"], r"^\d{4}-\d\d-\d\d$")
+                crumbs = nodes["BreadcrumbList"]["itemListElement"]
+                self.assertEqual([c["item"] for c in crumbs], ["https://memscan.dev/", "https://memscan.dev" + path])
+        # A data block cannot be closed from inside it, whatever the page's text holds.
+        self.assertEqual(build.plain("<p>One <code>two</code>.</p><p>Three</p>"), "One two. Three")
+        closed = build.structured_data(
+            build.site_pages()["index.html"], "https://x.example", "https://x.example/r", "", "2026-01-01"
+        )
+        self.assertEqual(closed.count("</script>"), 1)
+
+    def test_the_icons_a_browser_a_phone_and_a_search_engine_ask_for_are_there(self):
+        def png_size(data: bytes) -> tuple[int, int, int]:
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+            width, height = struct.unpack(">II", data[16:24])
+            return width, height, data[25]  # the last is the colour type: 2 is opaque, 6 has transparency
+
+        ico = (self.dist / "favicon.ico").read_bytes()
+        reserved, kind, count = struct.unpack("<HHH", ico[:6])
+        self.assertEqual((reserved, kind, count), (0, 1, 3))
+        sizes = []
+        for i in range(count):
+            width, height, _, _, _, _, length, offset = struct.unpack("<BBBBHHII", ico[6 + 16 * i : 22 + 16 * i])
+            self.assertEqual(png_size(ico[offset : offset + length])[:2], (width, height))
+            sizes.append(width)
+        self.assertEqual(sizes, [16, 32, 48])
+        self.assertEqual(png_size((self.dist / "apple-touch-icon.png").read_bytes()), (180, 180, 2), "no transparency")
+        manifest = json.loads(self.page("site.webmanifest"))
+        self.assertEqual(manifest["name"], "memscan")
+        for icon in manifest["icons"]:
+            side = int(icon["sizes"].split("x")[0])
+            self.assertEqual(png_size((self.dist / icon["src"].lstrip("/")).read_bytes())[:2], (side, side))
+        head = self.head("index.html")
+        for link in ('rel="icon" href="/favicon.ico"', 'rel="apple-touch-icon" href="/apple-touch-icon.png"'):
+            self.assertIn(link, head)
+        self.assertIn('rel="manifest" href="/site.webmanifest"', head)
+        self.assertTrue((self.dist / "assets" / "favicon.svg").is_file())
+        self.assertFalse((self.dist / "assets" / "favicon.ico").exists(), "one copy, where it is asked for")
+
+    def test_the_summary_for_assistants_points_at_pages_that_exist(self):
+        text = self.page("llms.txt")
+        self.assertTrue(text.startswith("# memscan\n\n> "))
+        self.assertIn(f"The current version is {cli.__version__}.", text)
+        links = re.findall(r"\]\((https://memscan\.dev[^)]*)\)", text)
+        self.assertEqual(len(links), 4)
+        for link in links:
+            path = link.removeprefix("https://memscan.dev").strip("/")
+            self.assertTrue((self.dist / path / "index.html").is_file(), link)
 
     def test_no_unfilled_placeholders_or_hidden_characters(self):
         for p in self.dist.rglob("*.html"):
@@ -191,6 +343,8 @@ class ServerTests(unittest.TestCase):
         cls.srv.RequestHandlerClass.store.close()
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
+    visitors = itertools.count()  # every signup a test sends is by someone new
+
     def setUp(self):
         self.srv.RequestHandlerClass.limiter = server.RateLimiter(limit=1000)
 
@@ -296,6 +450,125 @@ class ServerTests(unittest.TestCase):
             srv.server_close()
             srv.RequestHandlerClass.store.close()
 
+    def signups(self, port, requests):
+        """Send signups on one connection. Each request is a list of (header, value) pairs, so a header can
+        be sent twice. Returns the statuses."""
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        statuses = []
+        for pairs in requests:
+            body = json.dumps({"email": f"visitor{next(self.visitors)}@b.example"}).encode()
+            conn.putrequest("POST", "/api/waitlist")
+            for name, value in [("Content-Type", "application/json"), ("Content-Length", str(len(body))), *pairs]:
+                conn.putheader(name, value)
+            conn.endheaders(body)
+            resp = conn.getresponse()
+            resp.read()
+            statuses.append(resp.status)
+        conn.close()
+        return statuses
+
+    def test_icons_and_the_manifest_are_served_as_what_they_are(self):
+        for path, kind in (
+            ("/favicon.ico", "image/x-icon"),
+            ("/site.webmanifest", "application/manifest+json"),
+            ("/apple-touch-icon.png", "image/png"),
+            ("/llms.txt", "text/plain; charset=utf-8"),
+        ):
+            resp, body = self.request("GET", path)
+            self.assertEqual((resp.status, resp.getheader("Content-Type")), (200, kind), path)
+            self.assertTrue(body)
+            if not path.endswith(".txt"):
+                self.assertEqual(resp.getheader("Cache-Control"), "public, max-age=86400", path)
+
+    def test_a_header_that_names_the_visitor_is_read_only_when_the_server_is_told_a_proxy_sets_it(self):
+        # Not told about a proxy, the server takes nobody's word for who is calling: these two "visitors"
+        # are one connection and share one limit.
+        self.srv.RequestHandlerClass.limiter = server.RateLimiter(limit=1)
+        got = self.signups(self.port, [[("X-Real-IP", "198.51.100.1")], [("X-Real-IP", "198.51.100.2")]])
+        self.assertEqual(got, [201, 429])
+
+        log = self.tmp / "named" / "access.log"
+        srv = server.make_server(
+            "127.0.0.1", 0, self.dist, self.tmp / "named.sqlite3", ip_header="X-Real-IP", access_log=log
+        )
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            port = srv.server_address[1]
+            srv.RequestHandlerClass.limiter = server.RateLimiter(limit=1)
+            one, two = ("X-Real-IP", "203.0.113.7"), ("X-Real-IP", "203.0.113.8")
+            self.assertEqual(self.signups(port, [[one], [one], [two]]), [201, 429, 201], "a limit for each visitor")
+            # A header the visitor sent themself comes before the one the proxy adds. The proxy's counts.
+            self.assertEqual(self.signups(port, [[("X-Real-IP", "192.0.2.99"), two]]), [429])
+            # X-Forwarded-For says nothing here: this server was told to read one header.
+            srv.RequestHandlerClass.limiter = server.RateLimiter(limit=1)
+            forwarded = [[one, ("X-Forwarded-For", "192.0.2.1")], [one, ("X-Forwarded-For", "192.0.2.2")]]
+            self.assertEqual(self.signups(port, forwarded), [201, 429])
+            # Something that is not an address is never taken for one: it is the connection's own, twice.
+            srv.RequestHandlerClass.limiter = server.RateLimiter(limit=1)
+            junk = [[("X-Real-IP", "not-an-address")], [("X-Real-IP", "203.0.113.7, 203.0.113.8")]]
+            self.assertEqual(self.signups(port, junk), [201, 429])
+            srv.RequestHandlerClass.access_log.handlers[0].flush()
+            logged = log.read_text(encoding="utf-8")
+            self.assertIn(' 203.0.113.7 "POST /api/waitlist HTTP/1.1" 201', logged, "the log names the visitor")
+            self.assertNotIn("192.0.2.99", logged)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            srv.RequestHandlerClass.store.close()
+            for h in srv.RequestHandlerClass.access_log.handlers:
+                h.close()
+        for name in ("X Real IP", "X-Real-IP: 1.2.3.4", "-x", "x" * 65, "X-Réal"):
+            with self.subTest(name=name), self.assertRaises(SystemExit) as refused:
+                server.make_server("127.0.0.1", 0, self.dist, self.tmp / "bad.sqlite3", ip_header=name)
+            self.assertIn("--client-ip-header takes the name of a header", str(refused.exception))
+
+    def test_the_sites_other_name_is_redirected_to_the_canonical_one(self):
+        canonical = self.srv.RequestHandlerClass.canonical
+        self.assertEqual(canonical, "https://memscan.dev", "read from the front page that was built")
+        name = canonical.removeprefix("https://")
+
+        def ask(method, path, host):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            conn.request(method, path, headers={"Host": host})
+            resp = conn.getresponse()
+            body = resp.read()
+            conn.close()
+            return resp.status, resp.getheader("Location"), body
+
+        for method in ("GET", "HEAD"):
+            self.assertEqual(
+                ask(method, "/docs/?from=search#rules", "www." + name)[:2],
+                (308, canonical + "/docs/?from=search#rules"),
+                method,
+            )
+        self.assertEqual(ask("GET", "/", f"WWW.{name.upper()}.")[:2], (308, canonical + "/"), "however it is spelt")
+        # Whatever the path looks like, the redirect leads to the canonical address and nowhere else.
+        self.assertEqual(ask("GET", "//elsewhere.example/x", "www." + name)[1], canonical + "/elsewhere.example/x")
+        # Its own name, and names that are nothing to do with it, are served as ever.
+        for host in (name, "localhost", "www.elsewhere.example", "www." + name + ".elsewhere.example", ""):
+            self.assertEqual(ask("GET", "/docs/", host)[:2], (200, None), host)
+        # A health check is answered whatever name it came by, and a signup is never bounced.
+        self.assertEqual(ask("GET", "/api/health", "www." + name)[0], 200)
+        resp, _ = self.request("POST", "/api/waitlist", {"email": "www@b.example"}, {"Host": "www." + name})
+        self.assertEqual(resp.status, 201)
+        # A path that is not plain text goes to the front page rather than into a header.
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as raw:
+            raw.sendall(b"GET /caf\xe9 HTTP/1.1\r\nHost: www." + name.encode() + b"\r\nConnection: close\r\n\r\n")
+            answer = b""
+            while chunk := raw.recv(4096):
+                answer += chunk
+        self.assertTrue(answer.startswith(b"HTTP/1.1 308 "), answer[:40])
+        self.assertIn(b"Location: " + canonical.encode() + b"/\r\n", answer)
+
+        # A site whose pages call the www name canonical is the same thing the other way round.
+        page = b'<!doctype html><link rel="canonical" href="https://www.memory.example/">'
+        other = self.tmp / "www-dist"
+        other.mkdir()
+        (other / "index.html").write_bytes(page)
+        self.assertEqual(server.canonical_origin(other), "https://www.memory.example")
+        (other / "index.html").write_bytes(b"<!doctype html><title>no canonical link</title>")
+        self.assertEqual(server.canonical_origin(other), "", "no canonical address, no redirects")
+
     def test_starting_the_server_does_not_look_up_the_machines_name(self):
         with mock.patch("socket.getfqdn", side_effect=AssertionError("looked up the host name")):
             srv = server.make_server("127.0.0.1", 0, self.dist, self.tmp / "quick.sqlite3")
@@ -377,6 +650,143 @@ class DeploymentTests(unittest.TestCase):
             srv.RequestHandlerClass.store.close()
             for h in srv.RequestHandlerClass.access_log.handlers:
                 h.close()
+
+    @unittest.skipUnless(hasattr(os, "geteuid"), "needs POSIX users")
+    def test_started_as_root_the_server_hands_its_files_over_and_stops_being_root(self):
+        import pwd
+
+        tmp = Path(tempfile.mkdtemp(prefix="memscan-root-test-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        db, log = tmp / "data" / "waitlist.sqlite3", tmp / "data" / "logs" / "access.log"
+        log.parent.mkdir(parents=True)
+        for path in (db, log):
+            for suffix in ("", "-wal", "-shm", ".2026-12-11"):
+                path.with_name(path.name + suffix).write_text("")
+        (db.parent / "someone-elses.txt").write_text("")
+        (log.parent / "unrelated.log").write_text("")
+        did = []
+        account = pwd.struct_passwd(("svc", "x", 4242, 4343, "", "/nonexistent", "/bin/false"))
+        with (
+            mock.patch("pwd.getpwnam", return_value=account) as looked_up,
+            mock.patch("os.chown", side_effect=lambda p, u, g, **kw: did.append(("chown", Path(p), u, g, kw))),
+            mock.patch("os.setgroups", side_effect=lambda groups: did.append(("setgroups", groups))),
+            mock.patch("os.setgid", side_effect=lambda gid: did.append(("setgid", gid))),
+            mock.patch("os.setuid", side_effect=lambda uid: did.append(("setuid", uid))),
+        ):
+            self.assertTrue(server.give_up_root("svc", [db, log]))
+        looked_up.assert_called_once_with("svc")
+        given = {step[1].relative_to(tmp).as_posix() for step in did if step[0] == "chown"}
+        self.assertEqual(
+            given,
+            {
+                "data",
+                "data/waitlist.sqlite3",
+                "data/waitlist.sqlite3-wal",
+                "data/waitlist.sqlite3-shm",
+                "data/waitlist.sqlite3.2026-12-11",
+                "data/logs",
+                "data/logs/access.log",
+                "data/logs/access.log-wal",
+                "data/logs/access.log-shm",
+                "data/logs/access.log.2026-12-11",
+            },
+            "the files the server writes and their folders, and nothing that only happens to be there",
+        )
+        for step in did:
+            if step[0] == "chown":
+                self.assertEqual(step[2:], (4242, 4343, {"follow_symlinks": False}), "never through a link")
+        # Root goes last, and for good: once the user id is dropped nothing else could be changed.
+        self.assertEqual(did[-3:], [("setgroups", []), ("setgid", 4343), ("setuid", 4242)])
+        self.assertTrue(all(step[0] == "chown" for step in did[:-3]))
+
+        # Where the platform does not allow it, the server says so and carries on as it was started.
+        said = io.StringIO()
+        with (
+            mock.patch("pwd.getpwnam", return_value=account),
+            mock.patch("os.chown"),
+            mock.patch("os.setgroups", side_effect=PermissionError(1, "Operation not permitted")),
+            mock.patch("os.setuid") as dropped,
+            contextlib.redirect_stderr(said),
+        ):
+            self.assertFalse(server.give_up_root("svc", [db]))
+        dropped.assert_not_called()
+        self.assertIn("could not give up root to run as svc", said.getvalue())
+        self.assertIn("still running as root", said.getvalue())
+        with mock.patch("pwd.getpwnam", side_effect=KeyError("no-such-user")), self.assertRaises(SystemExit) as stop:
+            server.give_up_root("no-such-user", [db])
+        self.assertIn("names a user this machine does not have", str(stop.exception))
+
+    @unittest.skipUnless(hasattr(os, "geteuid"), "needs POSIX users")
+    def test_root_is_given_up_only_when_asked_and_only_when_the_server_is_root(self):
+        tmp = Path(tempfile.mkdtemp(prefix="memscan-runas-test-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        dist = self.build()
+        db, log = tmp / "db.sqlite3", tmp / "logs" / "access.log"
+
+        def serve(*extra, uid):
+            """Run the server's own entry point until it would start answering. Returns what it gave away."""
+            real = server.make_server
+            made = []
+
+            def make(*args, **kwargs):
+                srv = real(*args, **kwargs)
+                srv.serve_forever = lambda *a, **k: None
+                made.append(srv)
+                return srv
+
+            argv = ["--port", "0", "--dist", str(dist), "--db", str(db), "--access-log", str(log), *extra]
+            with (
+                mock.patch.object(server, "make_server", make),
+                mock.patch.object(server, "give_up_root", return_value=True) as gave,
+                mock.patch.object(server.signal, "signal"),
+                mock.patch("os.geteuid", return_value=uid),
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(server.main(argv), 0)
+            for h in made[0].RequestHandlerClass.access_log.handlers:
+                h.close()
+            return gave.call_args_list, out.getvalue()
+
+        calls, said = serve("--run-as", "nobody", uid=0)
+        self.assertEqual([c.args for c in calls], [("nobody", [db, log])])
+        self.assertIn("started as root; now running as nobody", said)
+        self.assertLess(said.index("now running as nobody"), said.index("serving "), "before anything is served")
+        self.assertEqual(serve("--run-as", "nobody", uid=1000)[0], [], "already someone else: nothing to give up")
+        self.assertEqual(serve(uid=0)[0], [], "not asked: a server run as root on purpose is left alone")
+        with mock.patch.dict(
+            os.environ, {"MEMSCAN_SITE_RUN_AS": "nobody", "MEMSCAN_SITE_CLIENT_IP_HEADER": "X-Real-IP"}
+        ):
+            args = server.parser().parse_args([])
+        self.assertEqual((args.run_as, args.client_ip_header), ("nobody", "X-Real-IP"), "both can come from the image")
+
+    def test_the_railway_settings_match_the_server_and_the_image(self):
+        repo = SITE.parent
+        settings = tomllib.loads((repo / "railway.toml").read_text(encoding="utf-8"))
+        docker = (SITE / "Dockerfile").read_text(encoding="utf-8")
+        build_, deploy = settings["build"], settings["deploy"]
+        self.assertEqual(build_["builder"], "DOCKERFILE")
+        self.assertTrue((repo / build_["dockerfilePath"]).is_file())
+        # The command it starts is one the server accepts, and it reads the header Railway sets.
+        command = deploy["startCommand"].split()
+        self.assertEqual(command[:3], ["python", "-P", "site/server.py"])
+        args = server.parser().parse_args(command[3:])
+        self.assertEqual((args.command, args.host, args.client_ip_header), ("serve", "0.0.0.0", "X-Real-IP"))
+        self.assertFalse(args.trust_proxy, "one header names the visitor there, not X-Forwarded-For")
+        self.assertRegex(args.client_ip_header, server.HEADER_NAME)
+        self.assertEqual(deploy["healthcheckPath"], "/api/health")
+        # Everything the image is built from starts a deployment when it changes.
+        watched = build_["watchPatterns"]
+        copied = {line.split()[1] for line in docker.splitlines() if line.startswith("COPY ") and "--from" not in line}
+        for source in sorted(copied):
+            top = "/" + source.split("/")[0]
+            self.assertTrue(top in watched or top + "/**" in watched, f"{source} is not watched")
+        self.assertIn("/railway.toml", watched)
+        # Railway mounts its volume as root. The image says who to become, and still starts unprivileged
+        # everywhere else.
+        self.assertIn("MEMSCAN_SITE_RUN_AS=nobody", docker)
+        self.assertIn("\nUSER nobody\n", docker)
+        self.assertIn("RAILWAY_RUN_UID=0", (repo / "railway.toml").read_text(encoding="utf-8"))
+        self.assertIn("RAILWAY_RUN_UID=0", (repo / "README.md").read_text(encoding="utf-8"))
 
     def test_the_one_command_deployment_is_wired_together(self):
         compose = (SITE / "deploy" / "compose.yml").read_text(encoding="utf-8")

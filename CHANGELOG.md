@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Website
+- **Deploys to Railway.** `railway.toml` builds `site/Dockerfile`, checks `/api/health` and deploys again only when the site's sources change; the README has the four commands. The server reads the visitor's address from the header a platform's proxy sets (`--client-ip-header X-Real-IP`), so the signup limit is per visitor there, and where a platform mounts its volume as root the server starts as root, hands its data files to an unprivileged user and stops being root before it serves anything (`--run-as`, set in the image).
+- **One address.** A request for the site's other name (`www.example.com` when the pages say `example.com`, or the reverse) is redirected to the same page at the canonical address.
+- **Written for search results.** Every page has a title and a description short enough to be shown whole (the build stops if one is not), structured data that says what the page says and nothing more (the program, its FAQ, breadcrumbs; no ratings, because there are none), and its own social preview text. The sitemap carries dates, `robots.txt` keeps crawlers out of the API, and `/llms.txt` describes the site for assistants.
+- **Icons where they are asked for**: `/favicon.ico`, an Apple touch icon, and a web manifest with 192 and 512 pixel icons.
+- **A new mark and wordmark.** The icon is redrawn (a continuous-curve shape, light from behind the point the brackets hold) and the name is set in the display face. The stylesheet no longer repaints the mark flat on dark pages.
+
+### Console and Team app
+- The new mark, in the favicon, the rail and the sign-in screen. Every copy is written from one drawing by `team/tools/sync_brand_mark.py`, and a test fails if one drifts.
+
 ## [0.4.0] - 2026-12-12
 
 The Team server gains access per repository, editable proposals, roles from single sign-on groups and more notifications. On the command line, one change: `memscan team apply` carries an expiry set on the server.

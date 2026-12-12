@@ -321,21 +321,31 @@ p {
     color var(--d-base) linear;
 }
 
+/* The lockup: the mark, lit, and the name set tight in the display face. The mark is the one object in
+   the bar that gives off light, so it is the first thing seen there. */
 .brand {
   display: inline-flex;
   align-items: center;
   justify-self: start;
-  gap: 10px;
-  font-family: var(--font-mono);
-  font-size: 1.0625rem;
-  font-weight: 700;
-  letter-spacing: -0.01em;
+  gap: 11px;
+  font-family: var(--font-sans);
+  font-size: 1.3125rem;
+  font-weight: 760;
+  line-height: 1;
+  letter-spacing: -0.035em;
   text-decoration: none;
 }
 
 .brand svg {
-  width: 26px;
-  height: 26px;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  filter: drop-shadow(0 1px 1px rgb(20 24 58 / 0.28)) drop-shadow(0 5px 12px rgb(106 61 245 / 0.34));
+  transition: filter 0.2s ease;
+}
+
+.brand:hover svg {
+  filter: drop-shadow(0 1px 1px rgb(20 24 58 / 0.28)) drop-shadow(0 6px 16px rgb(106 61 245 / 0.55));
 }
 
 .nav {
@@ -420,8 +430,17 @@ p {
   color: var(--term-text);
 }
 
-.site-header[data-ink] .brand rect {
-  fill: var(--ink-line-strong);
+/* On ink the mark would sink into the bar: a hair of light round its edge and a wider glow lift it off. */
+.site-header[data-ink] .brand {
+  color: #fff;
+}
+
+:is(.site-header[data-ink], .site-footer) .brand svg {
+  filter: drop-shadow(0 0 0.6px rgb(255 255 255 / 0.55)) drop-shadow(0 6px 18px rgb(124 92 255 / 0.6));
+}
+
+:is(.site-header[data-ink], .site-footer) .brand:hover svg {
+  filter: drop-shadow(0 0 0.6px rgb(255 255 255 / 0.7)) drop-shadow(0 6px 22px rgb(124 92 255 / 0.85));
 }
 
 .site-header[data-ink] .nav a {
@@ -4299,10 +4318,6 @@ main.is-page {
 
 .site-footer .brand {
   color: #fff;
-}
-
-.site-footer .brand rect {
-  fill: var(--ink-line);
 }
 
 .footer-brand p {

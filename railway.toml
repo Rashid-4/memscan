@@ -1,0 +1,23 @@
+# How the website in site/ runs on Railway (https://railway.com). Railway reads this file from the top of the
+# repository when a service is made from it; the steps are in the README, under "Website".
+#
+# Two things are set on the service itself, because this file cannot hold them:
+#   - a volume mounted at /data: the signups and the 30-day request log live there;
+#   - the variable RAILWAY_RUN_UID=0: Railway mounts volumes as root, so the server has to start as root
+#     to reach the volume. It hands the files to an unprivileged user and stops being root before it
+#     serves anything (MEMSCAN_SITE_RUN_AS in site/Dockerfile).
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "site/Dockerfile"
+# Only a change to what the site is built from starts a new deployment.
+watchPatterns = ["/site/**", "/src/**", "/examples/**", "/LICENSE", "/railway.toml"]
+
+[deploy]
+# Railway's edge gives the visitor's address in X-Real-IP. The signup limit and the request log go by it.
+# The port comes from the PORT variable, which Railway sets.
+startCommand = "python -P site/server.py --host 0.0.0.0 --client-ip-header X-Real-IP"
+healthcheckPath = "/api/health"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5

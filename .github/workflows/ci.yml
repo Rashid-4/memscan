@@ -252,6 +252,41 @@ jobs:
           docker exec site test -s /data/logs/access.log
           docker stop -t 20 site
           [ "$(docker inspect -f '{{.State.ExitCode}}' site)" = 0 ] || { docker logs site; exit 1; }
+      - name: Run the website the way Railway does, as root with a volume that root owns
+        run: |
+          sudo mkdir -p /tmp/railway-data
+          docker run -d --name railway -p 127.0.0.1:8081:3000 -e PORT=3000 --user 0 \
+            -v /tmp/railway-data:/data memscan-site:ci \
+            python -P site/server.py --host 0.0.0.0 --client-ip-header X-Real-IP
+          for _ in $(seq 1 40); do
+            curl -fs -o /dev/null http://127.0.0.1:8081/api/health && break
+            sleep 1
+          done
+          curl -fs -o /dev/null http://127.0.0.1:8081/api/health || { docker logs railway; exit 1; }
+          # It started as root to reach the volume, and serves as nobody.
+          docker logs railway 2>&1 | grep -q "started as root; now running as nobody"
+          uid=$(docker exec railway python -c "print(open('/proc/1/status').read().split('Uid:')[1].split()[0])")
+          [ "$uid" = 65534 ] || { echo "::error::the server runs as uid $uid, not as nobody"; exit 1; }
+          # The visitor is whoever the proxy's header names, so each one has a signup limit of their own.
+          signup() {
+            curl -s -o /dev/null -w "%{http_code}" -H "Content-Type: application/json" -H "X-Real-IP: $1" \
+              -d "{\"email\": \"$2\"}" http://127.0.0.1:8081/api/waitlist
+          }
+          for n in 1 2 3 4 5; do
+            [ "$(signup 203.0.113.7 "visitor$n@example.com")" = 201 ]
+          done
+          [ "$(signup 203.0.113.7 visitor6@example.com)" = 429 ]
+          [ "$(signup 203.0.113.8 visitor7@example.com)" = 201 ]
+          docker exec railway grep -q '203.0.113.7 "POST /api/waitlist' /data/logs/access.log
+          # What it wrote belongs to the user it became.
+          [ "$(docker exec railway stat -c %U /data/waitlist.sqlite3)" = nobody ]
+          [ "$(docker exec railway stat -c %U /data/logs/access.log)" = nobody ]
+          # The site's other name is sent to the one its pages call canonical.
+          to=$(curl -s -o /dev/null -w "%{http_code} %{redirect_url}" -H "Host: www.memscan.example" \
+            http://127.0.0.1:8081/docs/)
+          [ "$to" = "308 https://memscan.example/docs/" ] || { echo "::error::www answered: $to"; exit 1; }
+          docker stop -t 20 railway
+          [ "$(docker inspect -f '{{.State.ExitCode}}' railway)" = 0 ] || { docker logs railway; exit 1; }
       - name: Bring the one-command deployment up behind Caddy
         env:
           SITE_DOMAIN: memscan.localhost # Caddy makes its own certificate for a .localhost name

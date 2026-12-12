@@ -23,7 +23,10 @@ COPY --from=build /src/site/dist ./site/dist
 COPY site/server.py ./site/server.py
 RUN mkdir /data && chown nobody /data
 USER nobody
-ENV PORT=8080 MEMSCAN_SITE_DB=/data/waitlist.sqlite3 MEMSCAN_SITE_ACCESS_LOG=/data/logs/access.log
+# MEMSCAN_SITE_RUN_AS matters only where a platform starts the container as root to reach a volume it mounts
+# as root (Railway does, with RAILWAY_RUN_UID=0): the server then gives its files to this user and serves as it.
+ENV PORT=8080 MEMSCAN_SITE_DB=/data/waitlist.sqlite3 MEMSCAN_SITE_ACCESS_LOG=/data/logs/access.log \
+    MEMSCAN_SITE_RUN_AS=nobody
 EXPOSE 8080
 HEALTHCHECK CMD python -c "import urllib.request,os; urllib.request.urlopen(f'http://127.0.0.1:{os.environ[\"PORT\"]}/api/health', timeout=3)"
 CMD ["python", "-P", "site/server.py", "--host", "0.0.0.0", "--trust-proxy"]

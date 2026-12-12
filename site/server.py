@@ -5,9 +5,12 @@
     python -P site/server.py export --db /data/waitlist.sqlite3 > waitlist.csv
     python -P site/server.py delete someone@example.com --db /data/waitlist.sqlite3
     python -P site/server.py --access-log /data/access.log     # kept for 30 days, then deleted
+    python -P site/server.py --host 0.0.0.0 --client-ip-header X-Real-IP   # behind a platform's own proxy
 
 Run it behind a TLS-terminating reverse proxy in production (Caddy, nginx, a platform load balancer).
-Security headers come from dist/_headers, the same file Netlify and Cloudflare Pages read.
+Security headers come from dist/_headers, the same file Netlify and Cloudflare Pages read. A request for the
+site's other name (www.example.com when the pages say example.com, or the reverse) is redirected to the one
+the pages call canonical.
 """
 
 from __future__ import annotations
@@ -39,6 +42,8 @@ from urllib.parse import unquote, urlsplit
 
 SITE = Path(__file__).resolve().parent
 MAX_BODY = 4096
+HEADER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}\Z")
+_CANONICAL = re.compile(r'<link rel="canonical" href="(https://[A-Za-z0-9.-]+(?::\d{1,5})?)/?"')
 TEAM_SIZES = {"", "1–10", "11–50", "51–200", "201–1000", "More than 1000"}
 TOOLS = {"claude-code", "cursor", "copilot", "codex", "windsurf", "gemini", "other"}
 EMAIL = re.compile(
@@ -54,6 +59,8 @@ TYPES = {
     ".wasm": "application/wasm",
     ".svg": "image/svg+xml",
     ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".webmanifest": "application/manifest+json",
     ".woff2": "font/woff2",
     ".txt": "text/plain; charset=utf-8",
     ".xml": "application/xml",
@@ -195,19 +202,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
     store: Store
     limiter: RateLimiter
     trust_proxy: bool
+    ip_header: str = ""  # a header the proxy in front sets to the visitor's address, such as X-Real-IP
+    canonical: str = ""  # the origin the pages call canonical, such as https://example.com
     access_log: logging.Logger | None = None
 
     # ---- helpers
     def client_ip(self) -> str:
-        """The address to rate-limit by. Behind a proxy that is the last X-Forwarded-For entry, the one the
-        proxy itself added; everything before it is whatever the client chose to send."""
+        """The address to rate-limit by and to log. Behind a proxy it is what the proxy says: the header it
+        sets for the purpose (`ip_header`), or the last X-Forwarded-For entry, the one the proxy itself
+        added; everything before it is whatever the client chose to send. Neither is read unless the
+        server was told a proxy is in front, and something that is not an address is never taken for one."""
+        said: list[str] = []
+        if self.ip_header:
+            said.append((self.headers.get_all(self.ip_header) or [""])[-1])
         if self.trust_proxy:
-            forwarded = ",".join(self.headers.get_all("X-Forwarded-For") or [])
+            said.append(",".join(self.headers.get_all("X-Forwarded-For") or []).rsplit(",", 1)[-1])
+        for value in said:
             try:
-                return str(ipaddress.ip_address(forwarded.rsplit(",", 1)[-1].strip()))
+                return str(ipaddress.ip_address(value.strip()))
             except ValueError:
-                pass
+                continue
         return self.client_address[0]
+
+    def to_canonical(self, head_only: bool) -> bool:
+        """Answer a request for the site's other name (www.example.com when its pages say example.com, or
+        the reverse) with a redirect to the same page at the canonical address, so that the site has one
+        address for people and for search engines. True if the request was answered."""
+        wanted = urlsplit(self.canonical).netloc.lower()
+        if not wanted:
+            return False
+        other = wanted[4:] if wanted.startswith("www.") else "www." + wanted
+        if self.headers.get("Host", "").strip().lower().rstrip(".") != other:
+            return False
+        # The path goes back exactly as it came if it is plain; anything else is sent to the front page.
+        path = self.path if re.fullmatch(r"/[!-~]*", self.path) else "/"
+        self.send(308, b"", "text/plain", {"Location": self.canonical + path}, head_only)
+        return True
 
     def send(
         self, status: int, body: bytes, content_type: str, extra: dict[str, str] | None = None, head_only: bool = False
@@ -290,10 +320,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if urlsplit(self.path).path == "/api/health":
             self.send_json(200, {"ok": True})
             return
-        self.serve_static(head_only=False)
+        if not self.to_canonical(head_only=False):
+            self.serve_static(head_only=False)
 
     def do_HEAD(self) -> None:
-        self.serve_static(head_only=True)
+        if not self.to_canonical(head_only=True):
+            self.serve_static(head_only=True)
 
     def do_POST(self) -> None:
         if urlsplit(self.path).path != "/api/waitlist":
@@ -365,12 +397,28 @@ def access_logger(path: Path, days: int = LOG_DAYS) -> logging.Logger:
     return logger
 
 
+def canonical_origin(dist: Path) -> str:
+    """The origin the built front page calls canonical ('https://example.com'), or '' if it names none."""
+    with (dist / "index.html").open(encoding="utf-8", errors="replace") as f:
+        found = _CANONICAL.search(f.read(8192))
+    return found.group(1) if found else ""
+
+
 def make_server(
-    host: str, port: int, dist: Path, db: Path, *, trust_proxy: bool = False, access_log: Path | None = None
+    host: str,
+    port: int,
+    dist: Path,
+    db: Path,
+    *,
+    trust_proxy: bool = False,
+    ip_header: str = "",
+    access_log: Path | None = None,
 ) -> http.server.ThreadingHTTPServer:
     dist = dist.resolve()
     if not (dist / "index.html").exists():
         raise SystemExit(f"{dist} has no index.html; run 'python site/build.py' first")
+    if ip_header and not HEADER_NAME.match(ip_header):
+        raise SystemExit(f"--client-ip-header takes the name of a header, such as X-Real-IP: {ip_header[:60]!r}")
     handler = type(
         "SiteHandler",
         (Handler,),
@@ -380,13 +428,43 @@ def make_server(
             "store": Store(db),
             "limiter": RateLimiter(),
             "trust_proxy": trust_proxy,
+            "ip_header": ip_header,
+            "canonical": canonical_origin(dist),
             "access_log": access_logger(access_log) if access_log else None,
         },
     )
     return _Server((host, port), handler)
 
 
-def main(argv: list[str] | None = None) -> int:
+def give_up_root(user: str, files: list[Path]) -> bool:
+    """Started as root, hand the files the server writes to `user` and become that user for good.
+
+    Some platforms mount a volume as root, so a server that keeps its data on one has to be started as
+    root to use it at all. This is how it then serves nothing as root: each file in `files`, whatever sits
+    beside it under the same name (SQLite's -wal and -shm, yesterday's log) and the directory holding them
+    are given to `user`, and the process drops to that user and its group. True if it did. Where the
+    platform does not allow it, the server says so and carries on as it was started."""
+    import pwd  # noqa: PLC0415  POSIX only, like the rest of this function; the caller has checked
+
+    try:
+        account = pwd.getpwnam(user)
+    except KeyError:
+        raise SystemExit(f"--run-as names a user this machine does not have: {user[:60]!r}") from None
+    try:
+        for path in files:
+            folder = path.parent
+            for target in (folder, *(p for p in folder.iterdir() if p.name.startswith(path.name))):
+                os.chown(target, account.pw_uid, account.pw_gid, follow_symlinks=False)
+        os.setgroups([])
+        os.setgid(account.pw_gid)
+        os.setuid(account.pw_uid)
+    except OSError as e:
+        print(f"could not give up root to run as {user} ({e}); still running as root", file=sys.stderr, flush=True)
+        return False
+    return True
+
+
+def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Serve the memscan site and early-access API.")
     ap.add_argument("command", nargs="?", choices=("serve", "export", "delete"), default="serve")
     ap.add_argument("email", nargs="?", help="for 'delete': the address to remove from the early-access list")
@@ -396,11 +474,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--db", default=os.environ.get("MEMSCAN_SITE_DB", str(SITE / "waitlist.sqlite3")))
     ap.add_argument("--trust-proxy", action="store_true", help="use X-Forwarded-For for rate limiting")
     ap.add_argument(
+        "--client-ip-header",
+        default=os.environ.get("MEMSCAN_SITE_CLIENT_IP_HEADER", ""),
+        metavar="NAME",
+        help="the header the proxy in front sets to the visitor's address, such as X-Real-IP; only where "
+        "every request comes through that proxy",
+    )
+    ap.add_argument(
         "--access-log",
         default=os.environ.get("MEMSCAN_SITE_ACCESS_LOG", ""),
         help=f"write the request log to this file, a new one each day, kept for {LOG_DAYS} days (default: stderr)",
     )
-    args = ap.parse_args(argv)
+    ap.add_argument(
+        "--run-as",
+        default=os.environ.get("MEMSCAN_SITE_RUN_AS", ""),
+        metavar="USER",
+        help="if started as root, give the data files to this user and serve as that user",
+    )
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
 
     if args.command == "export":
         writer = csv.writer(sys.stdout)
@@ -429,8 +524,19 @@ def main(argv: list[str] | None = None) -> int:
 
     access_log = Path(args.access_log) if args.access_log else None
     server = make_server(
-        args.host, args.port, Path(args.dist), Path(args.db), trust_proxy=args.trust_proxy, access_log=access_log
+        args.host,
+        args.port,
+        Path(args.dist),
+        Path(args.db),
+        trust_proxy=args.trust_proxy,
+        ip_header=args.client_ip_header,
+        access_log=access_log,
     )
+    # The port is bound and the files are open: from here on root is not needed for anything.
+    if args.run_as and hasattr(os, "geteuid") and os.geteuid() == 0:
+        written = [Path(args.db), *([access_log] if access_log else [])]
+        if give_up_root(args.run_as, written):
+            print(f"started as root; now running as {args.run_as}", flush=True)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
     print(f"serving {args.dist} at http://{args.host}:{server.server_address[1]}", flush=True)
     with contextlib.suppress(KeyboardInterrupt):

@@ -32,7 +32,7 @@ import tomllib
 import urllib.request
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 SITE = Path(__file__).resolve().parent
 REPO = SITE.parent
@@ -1050,7 +1050,229 @@ def headers_file(cfg: dict[str, Any]) -> str:
         "  Cache-Control: public, max-age=31536000, immutable\n"
         "/pyodide/*\n"
         "  Cache-Control: public, max-age=31536000, immutable\n"
+        # Icons and the manifest keep one address for ever, so they are cached for a day, not a year.
+        + "".join(f"/{name}\n  Cache-Control: public, max-age=86400\n" for name in (*ROOT_ICONS, "site.webmanifest"))
     )
+
+
+# ---------------------------------------------------------------- what search engines read
+
+PYPI_URL = "https://pypi.org/project/memscan-cli/"
+INDEXED = "index, follow, max-image-preview:large, max-snippet:-1"
+ROOT_ICONS = ("favicon.ico", "apple-touch-icon.png", "icon-192.png", "icon-512.png")  # asked for at the top level
+MAX_TITLE, MAX_DESCRIPTION = 60, 160  # about what a results page shows before it cuts a line short
+
+
+class Page(NamedTuple):
+    """One page of the site: where its source is, what a results page says about it, and where it lives."""
+
+    source: str
+    title: str
+    description: str
+    path: str
+    section: str  # which link in the header is the current one
+    kind: str = "article"  # home | article | page | none (kept out of search results)
+    name: str = ""  # what it is called in a breadcrumb
+
+
+def site_pages() -> dict[str, Page]:
+    """Every page, by the file it is written to. Titles and descriptions are written for a results page:
+    what the page is about in the words people search with, and short enough to be shown whole."""
+    return {
+        "index.html": Page(
+            "index.html",
+            "memscan: reviewed memory and security scanning for AI agents",
+            "Review what your AI coding agents remember, sync approved memory to Claude Code, Cursor, Codex and "
+            "Copilot, and scan every agent file for prompt injection.",
+            "/",
+            "home",
+            "home",
+        ),
+        "docs/index.html": Page(
+            "docs.html",
+            "Documentation: agent memory, scanning and CI · memscan",
+            "Set up reviewed memory for AI coding agents, sync it to Claude Code, Cursor, Codex and Copilot, scan a "
+            "repository for prompt injection, and add both to CI.",
+            "/docs/",
+            "docs",
+            name="Documentation",
+        ),
+        "rules/index.html": Page(
+            "rules.html",
+            f"{len(RULES)} rules for CLAUDE.md, AGENTS.md and MCP configs · memscan",
+            f"All {len(RULES)} memscan rules for agent files, skills, memory and MCP configs: hidden text, prompt "
+            "injection, secrets and drift. What each one finds and how to fix it.",
+            "/rules/",
+            "rules",
+            name="Rules",
+        ),
+        "commands/index.html": Page(
+            "commands.html",
+            "CLI reference: every command and option · memscan",
+            "Every memscan command and option, generated from the program itself: scanning, fixing, baselines, "
+            "memory review, syncing to agents, MCP and Team commands.",
+            "/commands/",
+            "docs",
+            name="Commands",
+        ),
+        "privacy/index.html": Page(
+            "privacy.html",
+            "Privacy: what memscan and this site collect · memscan",
+            "What memscan and this website collect, and what they don't. The site has no analytics, advertising, "
+            "cookies or third-party scripts.",
+            "/privacy/",
+            "privacy",
+            "page",
+            "Privacy",
+        ),
+        "404.html": Page(
+            "404.html", "Page not found · memscan", "This page does not exist.", "/404.html", "none", "none"
+        ),
+    }
+
+
+def plain(markup: str) -> str:
+    """The text of a piece of markup as a person reads it: no tags, one space between words."""
+    spaced = re.sub(r"</(?:p|li|div|h[1-6])>|<br\s*/?>", " ", markup)
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", "", spaced)).split())
+
+
+def faq_items(body: str) -> list[tuple[str, str]]:
+    """The questions and answers in a page's FAQ, read from the markup people see so the two cannot differ."""
+    start = body.find('id="faq"')
+    if start < 0:
+        return []
+    section = body[start : body.find("</section>", start)]
+    found = re.findall(r"<details>\s*<summary>(.*?)</summary>(.*?)</details>", section, re.S)
+    return [(plain(question), plain(answer)) for question, answer in found]
+
+
+def structured_data(page: Page, base_url: str, repo_url: str, body: str, modified: str) -> str:
+    """The page described for search engines as schema.org JSON-LD, or '' for a page that is not indexed.
+    It says only what the page and the program say: there are no ratings or reviews to quote, so none are."""
+    if page.kind == "none":
+        return ""
+    url, home = base_url + page.path, site_pages()["index.html"]
+    website, publisher, software = base_url + "/#website", base_url + "/#publisher", base_url + "/#software"
+    image = base_url + "/assets/og.png"
+    graph: list[dict[str, Any]] = [
+        {
+            "@type": "WebSite",
+            "@id": website,
+            "url": base_url + "/",
+            "name": "memscan",
+            "description": home.description,
+            "inLanguage": "en",
+            "publisher": {"@id": publisher},
+        },
+        {
+            "@type": "Organization",
+            "@id": publisher,
+            "name": "memscan",
+            "url": base_url + "/",
+            "logo": {"@type": "ImageObject", "url": base_url + "/icon-512.png", "width": 512, "height": 512},
+            "sameAs": [repo_url, PYPI_URL],
+        },
+    ]
+    if page.kind == "home":
+        graph.append(
+            {
+                "@type": "SoftwareApplication",
+                "@id": software,
+                "name": "memscan",
+                "description": page.description,
+                "url": url,
+                "image": image,
+                "applicationCategory": "DeveloperApplication",
+                "operatingSystem": "macOS, Linux, Windows",
+                "softwareRequirements": "Python 3.11 or later",
+                "softwareVersion": __version__,
+                "license": "https://opensource.org/license/mit",
+                "isAccessibleForFree": True,
+                "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+                "downloadUrl": PYPI_URL,
+                "sameAs": [repo_url, PYPI_URL],
+                "publisher": {"@id": publisher},
+            }
+        )
+        questions = faq_items(body)
+        if questions:
+            graph.append(
+                {
+                    "@type": "FAQPage",
+                    "@id": url + "#faq",
+                    "isPartOf": {"@id": website},
+                    "mainEntity": [
+                        {"@type": "Question", "name": q, "acceptedAnswer": {"@type": "Answer", "text": a}}
+                        for q, a in questions
+                    ],
+                }
+            )
+    else:
+        graph.append(
+            {
+                "@type": "TechArticle" if page.kind == "article" else "WebPage",
+                "@id": url + "#page",
+                "url": url,
+                ("headline" if page.kind == "article" else "name"): page.title.rsplit(" · ", 1)[0],
+                "description": page.description,
+                "inLanguage": "en",
+                "dateModified": modified,
+                "image": image,
+                "isPartOf": {"@id": website},
+                "about": {"@id": software},
+                "publisher": {"@id": publisher},
+                **({"author": {"@id": publisher}} if page.kind == "article" else {}),
+            }
+        )
+        graph.append(
+            {
+                "@type": "BreadcrumbList",
+                "@id": url + "#breadcrumb",
+                "itemListElement": [
+                    {"@type": "ListItem", "position": 1, "name": "memscan", "item": base_url + "/"},
+                    {"@type": "ListItem", "position": 2, "name": page.name, "item": url},
+                ],
+            }
+        )
+    data = json_script({"@context": "https://schema.org", "@graph": graph})
+    return f'<script type="application/ld+json">{data}</script>'
+
+
+def llms_txt(base_url: str, repo_url: str) -> str:
+    """A short description of the site in Markdown, at /llms.txt, for the assistants people now ask instead
+    of searching: what memscan is, how to get it, and where each kind of answer lives."""
+    pages = site_pages()
+    listed = "".join(
+        f"- [{pages[out].name}]({base_url}{pages[out].path}): {pages[out].description}\n"
+        for out in ("docs/index.html", "rules/index.html", "commands/index.html", "privacy/index.html")
+    )
+    return (
+        "# memscan\n\n"
+        "> memscan is an open-source command-line tool that keeps what AI coding agents remember in your git "
+        "repository, where it is reviewed like code, written into the files Claude Code, Cursor, Codex, Copilot "
+        "and other agents read, and scanned for prompt injection and poisoning.\n\n"
+        "Install it with `pipx install memscan-cli`; the command is `memscan`. It needs Python 3.11 or later, has "
+        f"no dependencies and is MIT licensed. The current version is {__version__}.\n\n"
+        f"## Pages\n\n{listed}\n"
+        f"## Source\n\n- [Repository]({repo_url}): source code, README and changelog\n"
+        f"- [PyPI]({PYPI_URL}): releases\n"
+    )
+
+
+def webmanifest(description: str) -> str:
+    icons = [{"src": f"/icon-{n}.png", "sizes": f"{n}x{n}", "type": "image/png"} for n in (192, 512)]
+    manifest = {
+        "name": "memscan",
+        "short_name": "memscan",
+        "description": description,
+        "start_url": "/",
+        "display": "browser",
+        "background_color": "#f5f6f8",
+        "theme_color": "#f5f6f8",
+        "icons": icons,
+    }
+    return json.dumps(manifest, indent=2) + "\n"
 
 
 # ---------------------------------------------------------------- build
@@ -1086,6 +1308,8 @@ def build(dist: Path, tgz: Path | None = None, with_runtime: bool = True) -> dic
 
     # Static assets with content hashes for cache busting.
     shutil.copytree(SRC / "assets", dist / "assets", dirs_exist_ok=True)
+    for name in ROOT_ICONS:  # browsers, phones and crawlers ask for these at the top level
+        shutil.move(dist / "assets" / name, dist / name)
     hashes = {
         name: short_hash((SRC / "assets" / name).read_bytes())
         for name in ("styles.css", "main.js", "demos.js", "playground.js", "worker.js")
@@ -1132,72 +1356,51 @@ def build(dist: Path, tgz: Path | None = None, with_runtime: bool = True) -> dic
     }
 
     layout = (SRC / "layout.html").read_text(encoding="utf-8")
-    pages = {
-        "index.html": (
-            "index.html",
-            "memscan: reviewed memory for coding agents",
-            "Put what your coding agents learn into an inbox in your repository, approve it like code, write it into "
-            "the files Claude Code, Cursor, Codex and Copilot read, and scan all of it for poisoning.",
-            "/",
-            "home",
-        ),
-        "docs/index.html": (
-            "docs.html",
-            "Documentation · memscan",
-            "Set up reviewed agent memory, sync it to every agent, scan a repository and add both to CI.",
-            "/docs/",
-            "docs",
-        ),
-        "rules/index.html": (
-            "rules.html",
-            "Rules · memscan",
-            f"All {len(RULES)} memscan rules: what each finds and how to fix it.",
-            "/rules/",
-            "rules",
-        ),
-        "commands/index.html": (
-            "commands.html",
-            "Commands · memscan",
-            "Every memscan command and option, generated from the program itself.",
-            "/commands/",
-            "docs",
-        ),
-        "privacy/index.html": (
-            "privacy.html",
-            "Privacy · memscan",
-            "What memscan and this website collect, and what they don't.",
-            "/privacy/",
-            "privacy",
-        ),
-        "404.html": ("404.html", "Page not found · memscan", "This page does not exist.", "/404.html", "none"),
-    }
-    for out_name, (src_name, title, description, path, section) in pages.items():
-        body = render((SRC / "pages" / src_name).read_text(encoding="utf-8"), values)
+    pages = site_pages()
+    modified = date.today().isoformat()
+    for out_name, page in pages.items():
+        if page.kind != "none" and (len(page.title) > MAX_TITLE or len(page.description) > MAX_DESCRIPTION):
+            raise BuildError(
+                f"{out_name}: a title is at most {MAX_TITLE} characters and a description {MAX_DESCRIPTION}, or a "
+                f"results page cuts them short (they are {len(page.title)} and {len(page.description)})"
+            )
+        body = render((SRC / "pages" / page.source).read_text(encoding="utf-8"), values)
         page_values = {
             **values,
-            "title": esc(title),
-            "description": esc(description),
-            "canonical": esc(base_url + path),
+            "title": esc(page.title),
+            "description": esc(page.description),
+            "canonical": esc(base_url + page.path),
+            "robots": "noindex" if page.kind == "none" else INDEXED,
             "body": body,
-            **{f"nav_{s}": ' aria-current="page"' if s == section else "" for s in ("docs", "rules", "home")},
-            "main_class": "is-home" if section == "home" else "is-page",
+            **{f"nav_{s}": ' aria-current="page"' if s == page.section else "" for s in ("docs", "rules", "home")},
+            "main_class": "is-home" if page.section == "home" else "is-page",
         }
         target = dist / out_name
         target.parent.mkdir(parents=True, exist_ok=True)
-        # The body is inserted last so text inside it (such as preset files) is never parsed as a placeholder.
-        marker = "\x00body\x00"
-        page = render(layout.replace("{{body}}", marker), {k: v for k, v in page_values.items() if k != "body"})
-        target.write_text(page.replace(marker, body), encoding="utf-8")
+        # The body and the structured data are inserted last, so text inside them (such as preset files) is
+        # never parsed as a placeholder.
+        late = {
+            "\x00body\x00": body,
+            "\x00structured\x00": structured_data(page, base_url, cfg["repo_url"], body, modified),
+        }
+        marked = layout.replace("{{body}}", "\x00body\x00").replace("{{structured}}", "\x00structured\x00")
+        text = render(marked, {k: v for k, v in page_values.items() if k != "body"})
+        for marker, value in late.items():
+            text = text.replace(marker, value)
+        target.write_text(text, encoding="utf-8")
 
-    (dist / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {base_url}/sitemap.xml\n", encoding="utf-8")
-    urls = "".join(
-        f"  <url><loc>{esc(base_url + p)}</loc></url>\n" for p in ("/", "/docs/", "/commands/", "/rules/", "/privacy/")
+    indexed = [page.path for page in pages.values() if page.kind != "none"]
+    (dist / "robots.txt").write_text(
+        f"User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: {base_url}/sitemap.xml\n", encoding="utf-8"
     )
+    urls = "".join(f"  <url><loc>{esc(base_url + p)}</loc><lastmod>{modified}</lastmod></url>\n" for p in indexed)
     (dist / "sitemap.xml").write_text(
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n{urls}</urlset>\n',
         encoding="utf-8",
     )
+    (dist / "llms.txt").write_text(llms_txt(base_url, cfg["repo_url"]), encoding="utf-8")
+    (dist / "site.webmanifest").write_text(webmanifest(pages["index.html"].description), encoding="utf-8")
     (dist / ".well-known").mkdir()
     expires = date(date.today().year + 1, 12, 31).isoformat()
     (dist / ".well-known" / "security.txt").write_text(
