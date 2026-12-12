@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-12
+
 Fixes from an end-to-end audit of 0.2.0 by three independent testers (the command line, the Team server, and every claim in the documentation), each with a regression test.
 
 ### Scanner

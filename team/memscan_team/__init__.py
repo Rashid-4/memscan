@@ -4,4 +4,4 @@ A small self-hosted server (Python standard library and SQLite). It never has wr
 repositories push snapshots from CI and pull decisions back, so git stays the source of truth.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
