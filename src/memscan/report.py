@@ -73,6 +73,7 @@ class Context:
     config: Config | None = None
     headline: str | None = None  # replaces "scanned N agent files" (used by `memscan mcp`)
     notes: list[str] = field(default_factory=list)  # extra lines under the header
+    uninspected: int = 0  # MCP servers `memscan mcp` could not read: never a pass, whatever was found
 
 
 _COMMAND_START = re.compile(r"(?m)(^|\r)([^\S\n]*)::")
@@ -131,7 +132,19 @@ def _summary_line(ctx: Context) -> str:
         line += f" {ctx.suppressed} accepted in baseline."
     if ctx.ignored:
         line += f" {ctx.ignored} ignored by config."
+    if ctx.uninspected:
+        line += f" {ctx.uninspected} MCP server{'s' if ctx.uninspected != 1 else ''} could not be inspected."
     return line
+
+
+def _verdict(ctx: Context) -> tuple[str, bool]:
+    """(the words that end the summary, whether they say it failed). A server that could not be inspected
+    is a failure of its own: nothing is known about what it publishes."""
+    if ctx.fail_on is not None and ctx.failing:
+        return f"FAIL (--fail-on {ctx.fail_on.label})", True
+    if ctx.uninspected:
+        return "FAIL (not every server could be inspected)", True
+    return (f"pass (--fail-on {ctx.fail_on.label})", False) if ctx.fail_on is not None else ("", False)
 
 
 def render_text(ctx: Context, *, color: bool) -> str:
@@ -168,9 +181,9 @@ def render_text(ctx: Context, *, color: bool) -> str:
         out.append("")
 
     line = _summary_line(ctx)
-    if ctx.fail_on is not None:
-        verdict = f"FAIL (--fail-on {ctx.fail_on.label})" if ctx.failing else f"pass (--fail-on {ctx.fail_on.label})"
-        line += " " + paint(verdict, _COLORS[Severity.HIGH] if ctx.failing else _BOLD)
+    verdict, failed = _verdict(ctx)
+    if verdict:
+        line += " " + paint(verdict, _COLORS[Severity.HIGH] if failed else _BOLD)
     out.append(line)
     if ctx.findings:
         out.append(paint("Run 'memscan rules RULE' for what a rule means and how to fix it.", _DIM))
@@ -212,8 +225,8 @@ def _md(s: str) -> str:
 
 def render_markdown(ctx: Context) -> str:
     verdict = ""
-    if ctx.fail_on is not None:
-        verdict = " **Failed.**" if ctx.failing else " Passed."
+    if ctx.fail_on is not None or ctx.uninspected:
+        verdict = " **Failed.**" if ctx.failing or ctx.uninspected else " Passed."
     out = [
         f"### memscan {__version__}",
         "",
@@ -257,8 +270,9 @@ def render_json(ctx: Context) -> str:
                 "version": __version__,
                 "files_scanned": [{"path": f.display, "kind": f.kind} for f in ctx.files],
                 "summary": summary_counts(ctx.findings),
-                "failed": ctx.failing,
+                "failed": ctx.failing or bool(ctx.uninspected),
                 "fail_on": ctx.fail_on.label if ctx.fail_on is not None else "never",
+                **({"servers_not_inspected": ctx.uninspected} if ctx.uninspected else {}),
                 "suppressed_by_baseline": ctx.suppressed,
                 "ignored_by_config": ctx.ignored,
                 "hidden_below_min_severity": ctx.hidden,

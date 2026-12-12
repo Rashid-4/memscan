@@ -3,6 +3,7 @@
     python -P site/server.py                          # http://127.0.0.1:8000, data in site/waitlist.sqlite3
     python -P site/server.py --host 0.0.0.0 --port 8080 --db /data/waitlist.sqlite3 --trust-proxy
     python -P site/server.py export --db /data/waitlist.sqlite3 > waitlist.csv
+    python -P site/server.py delete someone@example.com --db /data/waitlist.sqlite3
 
 Run it behind a TLS-terminating reverse proxy in production (Caddy, nginx, a platform load balancer).
 Security headers come from dist/_headers, the same file Netlify and Cloudflare Pages read.
@@ -16,6 +17,7 @@ import csv
 import hashlib
 import hmac
 import http.server
+import ipaddress
 import json
 import mimetypes
 import os
@@ -138,6 +140,11 @@ class Store:
             )
         return existed is None
 
+    def delete(self, email: str) -> bool:
+        """Remove one signup, for a deletion request. Returns False when the address was not stored."""
+        with self.lock:
+            return self.db.execute("DELETE FROM waitlist WHERE email = ?", (email.strip().lower(),)).rowcount > 0
+
     def close(self) -> None:
         with self.lock:
             self.db.close()
@@ -187,10 +194,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # ---- helpers
     def client_ip(self) -> str:
+        """The address to rate-limit by. Behind a proxy that is the last X-Forwarded-For entry, the one the
+        proxy itself added; everything before it is whatever the client chose to send."""
         if self.trust_proxy:
-            forwarded = self.headers.get("X-Forwarded-For", "")
-            if forwarded:
-                return forwarded.split(",")[0].strip()
+            forwarded = ",".join(self.headers.get_all("X-Forwarded-For") or [])
+            try:
+                return str(ipaddress.ip_address(forwarded.rsplit(",", 1)[-1].strip()))
+            except ValueError:
+                pass
         return self.client_address[0]
 
     def send(
@@ -201,6 +212,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         headers.update(extra or {})
         headers["Content-Type"] = content_type
         headers["Content-Length"] = str(len(body))
+        if self.close_connection:
+            headers["Connection"] = "close"
         for name, value in headers.items():
             self.send_header(name, value)
         self.end_headers()
@@ -209,6 +222,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def send_json(self, status: int, obj: dict[str, Any]) -> None:
         self.send(status, json.dumps(obj).encode(), "application/json", {"Cache-Control": "no-store"})
+
+    def refuse(self, status: int, message: str) -> None:
+        """Answer a request whose body was not read, then close the connection, so the unread bytes can
+        never be taken for the next request on it."""
+        self.close_connection = True
+        self.send_json(status, {"error": message})
 
     def log_message(self, format: str, *args: Any) -> None:
         sys.stderr.write(f"{self.log_date_time_string()} {self.client_ip()} {format % args}\n")
@@ -269,26 +288,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if urlsplit(self.path).path != "/api/waitlist":
-            self.send_json(404, {"error": "Not found."})
+            self.refuse(404, "Not found.")
             return
         origin = self.headers.get("Origin")
         host = self.headers.get("Host", "")
         if origin and urlsplit(origin).netloc != host:
-            self.send_json(403, {"error": "Cross-site requests are not accepted."})
+            self.refuse(403, "Cross-site requests are not accepted.")
             return
         if not self.headers.get("Content-Type", "").startswith("application/json"):
-            self.send_json(415, {"error": "Send JSON."})
+            self.refuse(415, "Send JSON.")
             return
         try:
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
-            self.send_json(411, {"error": "Content-Length is required."})
+            self.refuse(411, "Content-Length is required.")
             return
         if length < 0 or length > MAX_BODY:
-            self.send_json(413, {"error": "Request too large."})
+            self.refuse(413, "Request too large.")
             return
         if not self.limiter.allow(self.client_ip()):
-            self.send_json(429, {"error": "Too many requests. Wait a few minutes."})
+            self.refuse(429, "Too many requests. Wait a few minutes.")
             return
         try:
             body = json.loads(self.rfile.read(length) or b"null")
@@ -306,7 +325,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_json(201 if created else 200, {"ok": True})
 
     def do_PUT(self) -> None:
-        self.send_json(405, {"error": "Method not allowed."})
+        self.refuse(405, "Method not allowed.")
 
     do_DELETE = do_PATCH = do_PUT
 
@@ -335,7 +354,8 @@ def make_server(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Serve the memscan site and early-access API.")
-    ap.add_argument("command", nargs="?", choices=("serve", "export"), default="serve")
+    ap.add_argument("command", nargs="?", choices=("serve", "export", "delete"), default="serve")
+    ap.add_argument("email", nargs="?", help="for 'delete': the address to remove from the early-access list")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
     ap.add_argument("--dist", default=str(SITE / "dist"))
@@ -352,6 +372,21 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             store.close()
         return 0
+
+    if args.command == "delete":
+        if not args.email or not EMAIL.match(args.email.strip()):
+            print("delete needs the email address to remove", file=sys.stderr)
+            return 2
+        store = Store(Path(args.db))
+        try:
+            removed = store.delete(args.email)
+        finally:
+            store.close()
+        print("Removed 1 signup." if removed else "That address is not on the list.")
+        return 0 if removed else 1
+    if args.email:
+        print(f"unexpected argument: {args.email[:60]}", file=sys.stderr)
+        return 2
 
     server = make_server(args.host, args.port, Path(args.dist), Path(args.db), args.trust_proxy)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())

@@ -114,6 +114,9 @@ class Entry:
     path: Path | None = None
     problems: list[Problem] = field(default_factory=list)
     body_line: int = 1  # line the body starts on, for findings
+    # A digest of the file as this process last read or wrote it, so a command can tell whether another
+    # one has changed the entry since. Empty for an entry that is not on disk.
+    disk: str = ""
 
     @property
     def title(self) -> str:
@@ -204,6 +207,16 @@ def fingerprint(body: str) -> str:
     norm = " ".join(body.split()).casefold()
     norm = _BULLET.sub("", norm).strip(" .;:!,")
     return hashlib.sha256(norm.encode("utf-8", "surrogatepass")).hexdigest()[:20]
+
+
+# What text with nothing in it comes to. It identifies no memory: every blank line, and every line of dots,
+# has it too, so it is never recorded as approved or dismissed and never matched against a file.
+EMPTY_FINGERPRINT = fingerprint("")
+
+
+def has_words(text: str) -> bool:
+    """False for text that says nothing: empty, or only spaces, punctuation and symbols."""
+    return any(c.isalnum() for c in text) and fingerprint(text) != EMPTY_FINGERPRINT
 
 
 def review_digest(fields: Mapping[str, Any]) -> str:
@@ -404,6 +417,8 @@ def validate(entry: Entry) -> list[Problem]:
             bad(f"path '{visible(glob, 60)}' {reason}")
     if not entry.body.strip():
         bad("the entry has no text", entry.body_line)
+    elif not has_words(entry.body):
+        bad("the text has no words in it; a memory has to say something", entry.body_line)
     elif len(entry.body) > MAX_BODY:
         bad(f"the text is {len(entry.body)} characters; keep a memory under {MAX_BODY}", entry.body_line)
     elif _BLOCK_MARKER.search(entry.body):

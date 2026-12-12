@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import getpass
-import os
 import re
 import sys
 import tomllib
@@ -149,7 +148,7 @@ def add_parsers(sub: Any) -> None:
     p.add_argument("--url", metavar="URL", help="the server's address (default: the one this repository uses)")
 
     p = cmd("logout", cmd_logout, "forget the sign-in key saved on this machine")
-    p.add_argument("--url", metavar="URL")
+    p.add_argument("--url", metavar="URL", help="the server's address (default: the one this repository uses)")
 
     cmd("status", cmd_status, "show which server this repository uses and who you are there")
 
@@ -181,7 +180,7 @@ def add_parsers(sub: Any) -> None:
         metavar="SOURCE",
         help="claude, gemini, codex, or a file or directory to import (repeatable)",
     )
-    p.add_argument("--type", choices=TYPES, default="note")
+    p.add_argument("--type", choices=TYPES, default="note", help="what kind of memory it is (default: note)")
     p.add_argument("--path", action="append", default=[], metavar="GLOB", help="only for these paths (repeatable)")
     p.add_argument("--evidence", metavar="REF", help="where this was learned: a file, a pull request, an issue")
     p.add_argument("--include-personal", action="store_true", help="with --from: also send memories about you")
@@ -244,12 +243,22 @@ def _default_branch(root: Path) -> str:
 
 def _wrong_branch(root: Path, team: TeamConfig, any_branch: bool) -> str:
     """What is being built, if it is not the branch the server is told about. A pull request never is,
-    whatever its branch is called: a fork can name its branch 'main'."""
+    whatever its branch is called: a fork can name its branch 'main'.
+
+    A commit checked out by itself (as most CI systems do) is on no branch. Where the CI says which branch
+    it is building, that is used; where nothing says, the answer is not guessed: it would let any commit
+    stand in for the default branch."""
     if any_branch:
         return ""
-    if os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_EVENT_NAME", "").startswith("pull_request"):
+    if teamclient.building_a_change():
         return "a pull request"
     branch = teamclient.current_branch(root)
+    if not branch and teamclient.detached(root):
+        raise StoreError(
+            f"cannot tell which branch this is: the checkout is a detached HEAD and this CI names no branch. "
+            f"The Team server is told about '{team.branch}' only. If this is that branch, pass --any-branch "
+            "(and run this step only for it)"
+        )
     return f"'{inline(branch, 80)}'" if branch and branch != team.branch else ""
 
 
@@ -455,13 +464,36 @@ def cmd_push(args: argparse.Namespace) -> int:
     )
     if left_out:
         say(f"{left_out} entr{'y was' if left_out == 1 else 'ies were'} left out: invalid, or holding a credential.")
+
+    def count(key: str) -> int:
+        value = got.get(key)
+        return value if isinstance(value, int) and not isinstance(value, bool) and 0 < value < 10**9 else 0
+
     news = [
-        f"{got[k]} {label}"
-        for k, label in (("new_proposals", "new to review"), ("merged", "now in effect"))
-        if isinstance(got.get(k), int) and not isinstance(got.get(k), bool) and got[k] > 0
+        f"{count(k)} {label}"
+        for k, label in (
+            ("new_proposals", "new to review"),
+            ("merged", "now in effect"),
+            ("overridden", "rejected there but in effect here"),
+        )
+        if count(k)
     ]
     if news:
         say("On the server: " + ", ".join(news) + ".")
+    # A snapshot is cut off at the server's limits. Say so: what was left out is not reviewed or searchable.
+    cut = [
+        f"{count(k)} {one if count(k) == 1 else many}"
+        for k, one, many in (
+            ("memories_left_out", "memory", "memories"),
+            ("inbox_left_out", "entry waiting in the inbox", "entries waiting in the inbox"),
+        )
+        if count(k)
+    ]
+    if cut:
+        say(
+            "Left out by the server, which takes a limited number per repository: " + " and ".join(cut) + ". "
+            "Retire or decide what is no longer needed; the rest are sent with a later push."
+        )
     return EXIT_OK
 
 

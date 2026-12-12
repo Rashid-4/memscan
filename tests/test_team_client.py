@@ -1,10 +1,13 @@
 """`memscan team ...` against a live Team server: connecting a repository, pushing, proposing and applying."""
 
+import argparse
 import contextlib
 import io
 import json
 import os
+import shutil
 import stat
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -12,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import FAKE, TempRepo, run_cli, tag
-from memscan import __version__, config
+from memscan import __version__, cli_team, config
 from memscan.memory import teamclient
 from memscan.memory.entry import fingerprint, review_digest
 from memscan.memory.server import Server
@@ -728,11 +731,134 @@ class AgentProposalTests(unittest.TestCase):
             self.assertEqual(text, "Not sent: the text failed the security scan.")
             self.assertEqual(len(c.store().inbox), 1)
 
+    def test_serve_team_without_a_sign_in_still_serves_and_keeps_proposals_in_the_inbox(self):
+        with Connected(token="") as c:
+            with mock.patch("memscan.cli_memory.Server") as made:
+                said = c.cli("serve", "--team")
+            (store, forward) = made.call_args.args
+            self.assertIsNone(forward, "nothing is forwarded without a sign-in")
+            made.return_value.serve.assert_called_once_with()
+            self.assertEqual(said.count("no token for"), 1, "one warning")
+            self.assertIn("Proposals are kept in this repository's inbox instead.", said)
+            self.assertNotIn("proposals go to the Team server", said)
+            _, is_error = self.call(Server(store, forward), "Prefer Zod at API boundaries.")
+            self.assertFalse(is_error)
+            self.assertEqual([e.body for e in c.store().inbox], ["Prefer Zod at API boundaries."])
+        with Connected(token="mei@acme.dev") as c:
+            with mock.patch("memscan.cli_memory.Server") as made:
+                said = c.cli("serve", "--team")
+            self.assertIsNotNone(made.call_args.args[1], "with a sign-in, proposals go to the server")
+            self.assertIn("proposals go to the Team server", said)
+
     def test_serve_team_needs_a_connection(self):
         with Connected(init=False) as c:
             c.cli("init", "--no-workflow")
             with mock.patch("sys.stdin", io.StringIO("")):
                 self.assertIn("not connected", c.cli("serve", "--team", code=2))
+
+
+class ReportedDefectTests(unittest.TestCase):
+    """One test for each defect the end-to-end audit found on the repository's side."""
+
+    def test_push_says_what_the_server_left_out(self):
+        with Connected() as c, mock.patch("memscan_team.core.MAX_INBOX", 2):
+            for text in ("Use tabs.", "Use pnpm, not npm.", "Run the linter before every commit."):
+                c.cli("add", text)
+            out = c.cli("team", "push")
+            self.assertIn("3 waiting in the inbox", out)
+            self.assertIn("On the server: 2 new to review.", out)
+            self.assertIn("Left out by the server", out)
+            self.assertIn("1 entry waiting in the inbox.", out)
+            self.assertEqual(len(c.live.team.proposals("open")), 2)
+        with Connected() as c:
+            c.cli("add", "Use tabs.")
+            self.assertNotIn("Left out", c.cli("team", "push"), "nothing to say when nothing was cut")
+
+    def test_push_reports_a_rejection_this_repository_did_not_follow(self):
+        with Connected() as c:
+            c.cli("add", "Deploys happen from the release branch only.")
+            c.cli("team", "push")
+            (p,) = c.live.team.proposals("open")
+            c.live.team.review(p["id"], c.live.grace, "reject", "We deploy from main now.")
+            c.cli("approve", p["entry_id"], MEMSCAN_AUTHOR="Maintainer <maint@acme.dev>")
+            self.assertIn("1 rejected there but in effect here", c.cli("team", "push"))
+            self.assertIn("No decisions are waiting", c.cli("team", "apply"))
+            self.assertEqual(c.statuses(), {"Deploys happen from the release branch only.": "overridden"})
+
+    def test_a_reason_is_kept_whole_in_the_decision_log(self):
+        with Connected() as c:
+            c.cli("team", "propose", "Use tabs.", **c.as_person("mei@acme.dev"))
+            (p,) = c.live.team.proposals("open")
+            reason = ("word " * 60).strip()[: teamclient.MAX_REASON]
+            self.assertEqual(len(reason), 299)
+            c.live.team.review(p["id"], c.live.grace, "reject", reason + "!")
+            c.cli("team", "apply")
+            self.assertEqual(c.store().dismissed[fingerprint("Use tabs.")]["reason"], reason + "!")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_a_detached_head_is_not_taken_for_the_default_branch(self):
+        def git(*args):
+            name = ["-c", "user.name=T", "-c", "user.email=t@acme.dev", "-c", "commit.gpgsign=false"]
+            subprocess.run(
+                ["git", "-c", "init.defaultBranch=main", *name, *args], cwd=c.root, check=True, capture_output=True
+            )
+
+        no_github = {"GITHUB_REF_NAME": "", "GITHUB_HEAD_REF": "", "GITHUB_EVENT_NAME": "", "GITHUB_SHA": ""}
+        with Connected() as c:
+            git("init", "-q")
+            git("add", "-A")
+            git("commit", "-q", "-m", "main")
+            self.assertIn("Sent to", c.cli("team", "push", **no_github), "on the branch itself, git says which it is")
+            git("checkout", "-q", "-b", "feature/x")
+            self.assertIn("Nothing sent: this is 'feature/x'", c.cli("team", "push", **no_github))
+            git("commit", "-q", "--allow-empty", "-m", "feature work")
+            git("checkout", "-q", "--detach", "HEAD")
+            before = len(c.live.team.events())
+            for command in ("push", "apply"):
+                out = c.cli("team", command, code=2, **no_github)
+                self.assertIn("cannot tell which branch this is", out)
+                self.assertIn("--any-branch", out)
+            self.assertEqual(len(c.live.team.events()), before, "nothing reached the server")
+            self.assertIn("Sent to", c.cli("team", "push", "--any-branch", **no_github))
+
+            # A CI system's own account of the branch settles it, and a change request is never the branch.
+            def push(**env):
+                return c.cli("team", "push", **no_github, **env)
+
+            self.assertIn("Sent to", push(CI_COMMIT_BRANCH="main"))
+            self.assertIn("Nothing sent: this is 'feature/x'", push(CI_COMMIT_BRANCH="feature/x"))
+            self.assertIn("Nothing sent: this is 'v1.2'", push(CI_COMMIT_REF_NAME="v1.2"))
+            self.assertIn("this is a pull request", push(CI_COMMIT_REF_NAME="main", CI_MERGE_REQUEST_IID="7"))
+            self.assertIn(
+                "this is a pull request", push(CI_COMMIT_BRANCH="main", CI_PIPELINE_SOURCE="merge_request_event")
+            )
+            self.assertIn("Sent to", push(JENKINS_URL="https://ci.acme.dev/", BRANCH_NAME="main"))
+            self.assertIn("Sent to", push(JENKINS_URL="https://ci.acme.dev/", GIT_BRANCH="origin/main"))
+            self.assertIn(
+                "this is a pull request", push(JENKINS_URL="https://ci.acme.dev/", BRANCH_NAME="main", CHANGE_ID="3")
+            )
+            self.assertIn("cannot tell", c.cli("team", "push", code=2, **no_github, BRANCH_NAME="main"), "not Jenkins")
+            self.assertIn("Sent to", push(CIRCLE_BRANCH="main"))
+            self.assertIn("this is a pull request", push(BUILDKITE_BRANCH="main", BUILDKITE_PULL_REQUEST="12"))
+            self.assertIn("Sent to", push(BUILDKITE_BRANCH="main", BUILDKITE_PULL_REQUEST="false"))
+            self.assertIn("Sent to", push(BUILD_SOURCEBRANCH="refs/heads/main"))
+            self.assertIn("Nothing sent: this is 'refs/pull/5/merge'", push(BUILD_SOURCEBRANCH="refs/pull/5/merge"))
+            self.assertIn("this is a pull request", push(BITBUCKET_BRANCH="main", BITBUCKET_PR_ID="4"))
+
+    def test_every_option_of_the_team_commands_has_help(self):
+        parser = argparse.ArgumentParser()
+        cli_team.add_parsers(parser.add_subparsers())
+
+        def walk(node):
+            for action in node._actions:
+                if isinstance(action.choices, dict):
+                    for child in action.choices.values():
+                        yield from walk(child)
+                elif action.dest != "help":
+                    yield node.prog, action
+
+        missing = [f"{prog} {action.dest}" for prog, action in walk(parser) if not action.help]
+        self.assertEqual(missing, [])
 
 
 if __name__ == "__main__":

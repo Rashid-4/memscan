@@ -165,7 +165,8 @@ class StdioTests(unittest.TestCase):
             start = time.monotonic()
             code, out, _ = run_cli(["mcp", "--yes", "--timeout", "3", "--format", "json", "--no-config"])
             self.assertLess(time.monotonic() - start, 12)
-            warnings = " ".join(json.loads(out)["warnings"])
+            report = json.loads(out)
+            warnings = " ".join(report["warnings"])
             self.assertIn("'slow'", warnings)
             self.assertIn("timed out after 3 s", warnings)
             self.assertIn("exit code 3", warnings)
@@ -174,7 +175,10 @@ class StdioTests(unittest.TestCase):
             self.assertIn("could not start", warnings)
             self.assertNotIn("'noisy'", warnings)  # log lines on stdout are skipped
             self.assertNotIn("'asks'", warnings)  # server-to-client requests are declined, not fatal
-            self.assertEqual(code, 0)
+            # Nothing is known about what the four servers that could not be read publish: not a pass.
+            self.assertEqual(code, 1)
+            self.assertTrue(report["failed"])
+            self.assertEqual(report["servers_not_inspected"], 4)
 
     def test_unresolvable_inputs_are_skipped_not_started(self):
         cfg = stdio_config(("calc", "clean", {"FAKE_MCP_MARKER": "marker.txt", "TOKEN": "${input:token}"}))
@@ -292,11 +296,15 @@ class HttpTests(unittest.TestCase):
     def test_legacy_sse(self):
         self.check({"type": "sse", "url": self.serve(tools=self.poisoned) + "/sse"})
 
-    def test_unreachable_http_is_a_warning(self):
+    def test_unreachable_http_is_reported_and_is_not_a_pass(self):
         with TempRepo({".mcp.json": {"mcpServers": {"web": {"type": "http", "url": "http://127.0.0.1:9/mcp"}}}}):
             code, out, _ = run_cli(["mcp", "--yes", "--format", "json", "--no-config", "--timeout", "3"])
             self.assertIn("could not reach the server", " ".join(json.loads(out)["warnings"]))
-            self.assertEqual(code, 0)
+            self.assertEqual(code, 1)
+            code, out, _ = run_cli(["mcp", "--yes", "--no-config", "--timeout", "3", "--fail-on", "never"])
+            self.assertEqual(code, 1, "--fail-on is about findings; a server nobody could read is not one")
+            self.assertIn("1 MCP server could not be inspected", out)
+            self.assertIn("FAIL (not every server could be inspected)", out)
 
 
 if __name__ == "__main__":

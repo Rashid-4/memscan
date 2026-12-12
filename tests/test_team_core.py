@@ -1,11 +1,14 @@
 """The Team server's rules, without HTTP: people, keys, snapshots, proposals, approval rules and the audit log."""
 
 import csv
+import gc
 import io
 import shutil
+import sqlite3
 import tempfile
 import time
 import unittest
+import warnings
 from pathlib import Path
 
 from helpers import FAKE, needs, tag
@@ -13,8 +16,9 @@ from helpers import FAKE, needs, tag
 needs("team", "memscan_team")
 
 from memscan.memory.entry import fingerprint
-from memscan_team.core import Actor, TeamError
-from memscan_team.db import Database
+from memscan_team import db as team_db
+from memscan_team.core import MAX_INBOX, MAX_MEMORIES, MAX_REASON, Actor, TeamError
+from memscan_team.db import Database, SchemaError
 from team_helpers import memory, new_team, snapshot
 
 
@@ -597,6 +601,18 @@ class SearchAndAuditTests(TeamCase):
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_a_file_that_is_not_a_database_leaves_no_connection_open(self):
+        # Python warns about a connection that is dropped without being closed. Turn that warning into an
+        # error and collect at once, so the test does not depend on when the collector happens to run.
+        with tempfile.TemporaryDirectory(prefix="memscan-team-db-") as tmp:
+            path = Path(tmp) / "team.sqlite3"
+            path.write_text("this is not a database, however it is named\n" * 40)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", ResourceWarning)
+                with self.assertRaises(sqlite3.DatabaseError):
+                    Database(path)
+                gc.collect()
+
     def test_transactions_roll_back_and_newer_schemas_are_refused(self):
         directory = Path(tempfile.mkdtemp(prefix="memscan-team-db-"))
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
@@ -613,6 +629,304 @@ class DatabaseTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as caught:
             Database(directory / "t.sqlite3")
         self.assertIn("newer", str(caught.exception))
+
+
+class ReportedDefectTests(TeamCase):
+    """One test for each defect the end-to-end audit of the Team server found in this module."""
+
+    def inbox(self, body, **fields):
+        return {
+            "id": "mem_" + fingerprint(body)[:10],
+            "type": "note",
+            "body": body,
+            "author": "Mei <mei@acme.dev>",
+            **fields,
+        }
+
+    def test_lists_are_fetched_a_page_at_a_time_with_a_total_and_a_fixed_order(self):
+        ids = [self.propose(f"Proposal number {i}.")["id"] for i in range(5)]
+        first = self.team.proposals("open", limit=2)
+        second = self.team.proposals("open", limit=2, before=first[-1]["id"])
+        third = self.team.proposals("open", limit=2, before=second[-1]["id"])
+        self.assertEqual(
+            [p["id"] for p in first + second + third], sorted(ids, reverse=True), "newest first, none twice"
+        )
+        self.assertEqual(self.team.count_proposals("open"), 5)
+        self.team.review(ids[4], self.grace, "approve")  # the list changes under the reader
+        self.assertEqual([p["id"] for p in self.team.proposals("open", limit=2, before=first[-1]["id"])], ids[2:0:-1])
+        self.assertEqual((self.team.count_proposals("open"), self.team.count_proposals("decided")), (4, 1))
+        self.assertEqual(self.team.count_proposals("open", "acme/none"), 0)
+
+        self.push(memories=[memory(f"Service {i} listens on port {9000 + i}.", id=f"mem_{i}") for i in range(5)])
+        pages = [self.team.search("service", limit=2, offset=n) for n in (0, 2, 4)]
+        bodies = [m["body"] for page in pages for m in page]
+        self.assertEqual((len(bodies), len(set(bodies))), (5, 5), "every match once")
+        self.assertEqual(
+            bodies, [m["body"] for m in self.team.search("service", limit=10)], "the order does not change"
+        )
+        self.assertEqual((self.team.count_memories("service"), self.team.count_memories("nothing")), (5, 0))
+
+    def test_a_rejection_the_repository_did_not_follow_does_not_read_as_a_rejection(self):
+        text = "Deploys happen from the release branch only."
+        self.push(inbox=[self.inbox(text)])
+        (p,) = self.team.proposals("open")
+        self.team.review(p["id"], self.grace, "reject", "We deploy from main now.")
+        # The repository approved the entry itself: it is in effect there, whatever was decided here.
+        stats = self.push(memories=[memory(text)], inbox=[])
+        after = self.team.proposal_view(p["id"])
+        self.assertEqual((after["status"], stats["overridden"], stats["recorded"]), ("overridden", 1, 0))
+        self.assertIn("did not take effect", after["note"])
+        self.assertFalse(after["skipped"])
+        self.assertEqual(self.team.decisions(self.repo), [], "there is no rejection left to carry out")
+        logged = [e for e in self.team.events() if e["action"] == "proposal.overridden"]
+        self.assertEqual(
+            [(e["subject"], e["repo"], e["actor"]) for e in logged], [(f"#{p['id']}", "acme/web", "ci:acme/web")]
+        )
+        self.assertEqual(self.push(memories=[memory(text)])["overridden"], 0, "said once")
+        self.assertEqual([x["id"] for x in self.team.proposals("decided")], [p["id"]])
+        with self.assertRaises(TeamError):
+            self.team.reopen(p["id"], self.ada)
+
+        # The same for a rejection the repository had already recorded and later went back on.
+        other = "Use tabs."
+        made = self.propose(other)
+        self.team.review(made["id"], self.grace, "reject")
+        self.push(memories=[memory(text)], dismissed=[fingerprint(other)])
+        self.assertTrue(self.team.proposal(made["id"])["applied"])
+        self.push(memories=[memory(text), memory(other, id="mem_y")])
+        self.assertEqual(self.status(made["id"]), "overridden")
+        # Once the repository retires it, it can be proposed again like any text that was in effect.
+        self.push(memories=[memory(text)])
+        self.assertEqual(self.propose(other, again=True)["outcome"], "added")
+
+    def test_a_proposal_is_approved_when_a_removed_rule_or_a_changed_role_leaves_its_rules_met(self):
+        rule = self.team.add_rule({"repo": "acme/web", "min_approvals": 2}, "ada")
+        made = self.propose("Background jobs must be idempotent.")
+        self.assertEqual(self.team.review(made["id"], self.grace, "approve")["status"], "open")
+        self.team.remove_rule(rule["id"], "ada")
+        after = self.team.proposal_view(made["id"])
+        self.assertEqual(
+            (after["status"], bool(after["decided"])), ("approved", True), "one approval is all it needs now"
+        )
+        approved = [e for e in self.team.events() if e["action"] == "proposal.approved"]
+        self.assertEqual((approved[0]["actor"], approved[0]["detail"]), ("system", "its approvals now meet the rules"))
+        self.assertEqual(
+            [d["approved_by"] for d in self.team.decisions(self.repo)], [["Grace Hopper <grace@acme.dev>"]]
+        )
+
+        # An approver who is demoted and made a reviewer again: the approval counts again, with no new review.
+        second = self.propose("Never push to main.")
+        self.team.review(second["id"], self.linus, "approve")
+        self.team.update_user(self.linus["id"], role="member")
+        self.team.decisions(self.repo)  # the repository collects: the approval no longer counts
+        self.assertEqual(self.status(second["id"]), "open")
+        self.team.update_user(self.linus["id"], role="reviewer")
+        self.assertEqual(self.status(second["id"]), "approved")
+        # Nothing is approved that does not meet its rules: no approval, a flagged text, the proposer's own.
+        third = self.propose("Nobody has looked at this.")
+        own = self.propose("Grace proposed this herself.", who=self.grace)
+        self.assertEqual(self.team.settle(), 0)
+        self.assertEqual((self.status(third["id"]), self.status(own["id"])), ("open", "open"))
+
+    def test_the_proposer_may_approve_where_one_of_several_rules_lets_them(self):
+        self.team.add_rule(
+            {"repo": "acme/web", "path": "docs", "reviewers": ["grace@acme.dev"], "allow_self": True}, "ada"
+        )
+        self.team.add_rule({"repo": "acme/web", "path": "docs"}, "ada")
+        made = self.propose("The changelog is generated; never edit it by hand.", who=self.grace, paths=["docs/**"])
+        mine = self.team.review(made["id"], self.grace, "approve")
+        self.assertEqual(mine["status"], "open", "the rule that does not let the proposer count is still unmet")
+        self.assertEqual([(r["have"], r["met"]) for r in mine["requirements"]], [(1, True), (0, False)])
+        self.assertEqual(self.team.review(made["id"], self.linus, "approve")["status"], "approved")
+        # Where no rule that applies lets the proposer count, they are still refused, as before.
+        elsewhere = self.propose("Use pnpm, not npm.", who=self.grace, paths=["apps/**"])
+        with self.assertRaises(TeamError) as refused:
+            self.team.review(elsewhere["id"], self.grace, "approve")
+        self.assertEqual(refused.exception.status, 409)
+
+    def test_the_audit_export_leaves_empty_cells_empty(self):
+        self.team.log("=cmd()", "test.formula", detail="-2+3")
+        rows = list(csv.reader(io.StringIO(self.team.events_csv())))
+        cells = [cell for row in rows[1:] for cell in row]
+        self.assertNotIn("'", cells, "an empty cell is not a formula")
+        self.assertIn("", cells)
+        self.assertEqual(
+            (rows[-1][2], rows[-1][6]), ("'=cmd()", "'-2+3"), "what a spreadsheet would run is still neutralised"
+        )
+
+    def test_proposals_from_a_snapshot_are_in_the_audit_log_and_rule_numbers_are_not_reused(self):
+        self.push(inbox=[self.inbox("Integration tests need Docker.")])
+        (p,) = self.team.proposals("open")
+        created = [e for e in self.team.events() if e["action"] == "proposal.created"]
+        self.assertEqual(
+            [(e["subject"], e["actor"], e["repo"]) for e in created], [(f"#{p['id']}", "ci:acme/web", "acme/web")]
+        )
+        self.push(inbox=[self.inbox("Integration tests need Docker.")])
+        self.assertEqual(len([e for e in self.team.events() if e["action"] == "proposal.created"]), 1, "once")
+
+        first = self.team.add_rule({"repo": "acme/web"}, "ada")
+        self.team.remove_rule(first["id"], "ada")
+        second = self.team.add_rule({"repo": "acme/api", "path": "docs"}, "ada")
+        self.assertGreater(second["id"], first["id"], "'rule 1' in the log always means the same rule")
+        removed = next(e for e in self.team.events() if e["action"] == "rule.removed")
+        self.assertEqual(
+            (removed["repo"], removed["subject"], removed["detail"]), ("acme/web", "rule 1", "path= min=1")
+        )
+
+    def test_a_rule_must_name_people_who_can_approve_and_only_fields_a_rule_has(self):
+        self.team.add_user("away@acme.dev", "Away", "reviewer")
+        self.team.update_user(self.team.user_by_email("away@acme.dev")["id"], disabled=True)
+        for bad, why in (
+            ({"reviewers": ["ghost@nowhere.example"]}, "no one here"),
+            ({"reviewers": ["mei@acme.dev"]}, "is a member"),
+            ({"reviewers": ["ada@acme.dev", "away@acme.dev"]}, "is disabled"),
+            ({"repo": "acme/web", "min_aprovals": 2}, "min_aprovals"),
+            ({"repo": "acme/web", "reviewer": ["ada@acme.dev"]}, "unknown field"),
+        ):
+            with self.assertRaises(TeamError, msg=repr(bad)) as refused:
+                self.team.add_rule(bad, "ada")
+            self.assertIn(why, str(refused.exception))
+        self.assertEqual(self.team.rules(), [])
+        self.assertEqual(
+            self.team.add_rule({"reviewers": ["Grace@acme.dev", "ada@acme.dev"]}, "ada")["min_approvals"], 1
+        )
+
+    def test_a_snapshot_says_what_its_limits_left_out(self):
+        stats = self.push()
+        self.assertEqual((stats["memories_left_out"], stats["inbox_left_out"]), (0, 0))
+        many = [memory(f"Memory {i}.", id=f"mem_{i}") for i in range(MAX_MEMORIES + 7)]
+        waiting = [self.inbox(f"Waiting entry number {i}.") for i in range(MAX_INBOX + 3)]
+        stats = self.push(memories=many, inbox=waiting)
+        self.assertEqual((stats["memories"], stats["memories_left_out"]), (MAX_MEMORIES, 7))
+        self.assertEqual((stats["inbox"], stats["inbox_left_out"]), (MAX_INBOX, 3))
+
+    def test_a_decision_the_repository_skips_is_no_longer_in_its_pull_request(self):
+        made = self.propose("Handlers validate their input.")
+        self.team.review(made["id"], self.grace, "approve")
+        self.team.mark_applied(self.repo, [made["id"]], [], "ci:acme/web")
+        self.assertEqual(self.status(made["id"]), "applied")
+        why = "this repository's scanner blocks it (MS901)"
+        self.team.mark_applied(self.repo, [], [{"id": made["id"], "reason": why}], "ci:acme/web")
+        after = self.team.proposal_view(made["id"])
+        self.assertEqual(
+            (after["status"], after["applied"], after["note"], after["skipped"]), ("approved", "", why, True)
+        )
+        self.assertEqual(
+            [d["id"] for d in self.team.decisions(self.repo)], [made["id"]], "it is still to be carried out"
+        )
+        self.team.mark_applied(self.repo, [], [{"id": made["id"], "reason": why}], "ci:acme/web")
+        self.assertEqual(self.actions().count("proposal.skipped"), 1, "the same reason is recorded once")
+        self.team.mark_applied(self.repo, [made["id"]], [], "ci:acme/web")
+        after = self.team.proposal_view(made["id"])
+        self.assertEqual((after["status"], after["note"], after["skipped"]), ("applied", "", False))
+
+    def test_a_reason_has_one_length_and_is_kept_whole(self):
+        made = self.propose("Use tabs.")
+        with self.assertRaises(TeamError) as refused:
+            self.team.review(made["id"], self.grace, "reject", "x" * (MAX_REASON + 1))
+        self.assertIn(str(MAX_REASON), str(refused.exception))
+        self.assertEqual(self.status(made["id"]), "open", "nothing was decided with a reason that would be cut")
+        reason = ("word " * 60)[:MAX_REASON]
+        self.team.review(made["id"], self.grace, "reject", reason)
+        (decision,) = self.team.decisions(self.repo)
+        self.assertEqual(decision["reason"], reason.strip())
+
+    def test_health_means_the_database_can_be_written_to(self):
+        self.assertTrue(self.team.healthy())
+        before = self.team.db.one("SELECT value FROM meta WHERE key = 'probe'")["value"]
+        for _ in range(20):
+            self.assertTrue(self.team.healthy())
+        after = self.team.db.one("SELECT value FROM meta WHERE key = 'probe'")["value"]
+        self.assertEqual(before, after, "asking again at once does not write again")
+        self.assertTrue(self.team.db.writable())
+        closed = Database(self.dir / "other.sqlite3")
+        closed.close()
+        self.assertFalse(closed.writable())
+
+    def test_keys_can_be_listed_and_revoked_from_the_server_s_own_command_line(self):
+        raw = self.team.new_key(self.mei["id"], "laptop")
+        (key,) = self.team.keys(self.mei["id"])
+        self.assertEqual(self.team.key_owner(raw), "mei@acme.dev")
+        self.assertEqual((self.team.key_owner("mst_u_unknown"), self.team.key_owner(None)), ("", ""))
+        with self.assertRaises(TeamError):
+            self.team.revoke_key(key["id"], None)
+        self.team.revoke_key(key["id"], None, operator="cli")
+        self.assertIsNone(self.team.authenticate(raw))
+        last = self.team.events(limit=1)[0]
+        self.assertEqual((last["actor"], last["action"], last["subject"]), ("cli", "key.revoked", "mei@acme.dev"))
+
+
+class UpgradeTests(unittest.TestCase):
+    """A database written by the first release is brought up to date in place, with nothing lost."""
+
+    def old_database(self):
+        directory = Path(tempfile.mkdtemp(prefix="memscan-team-old-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        path = directory / "team.sqlite3"
+        first_release = team_db._SCHEMA.replace(
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,\n    repo TEXT NOT NULL DEFAULT '*'",
+            "id INTEGER PRIMARY KEY,\n    repo TEXT NOT NULL DEFAULT '*'",
+        ).replace(", 'withdrawn', 'overridden')", ", 'withdrawn')")
+        self.assertNotIn("overridden", first_release)
+        conn = sqlite3.connect(path)
+        conn.executescript(first_release)
+        conn.executescript(
+            """
+            INSERT INTO meta(key, value) VALUES ('schema', '1');
+            INSERT INTO users(id, email, name, role, created) VALUES (1, 'ada@acme.dev', 'Ada', 'admin', 't');
+            INSERT INTO repos(id, slug, created) VALUES (1, 'acme/web', 't');
+            INSERT INTO proposals(id, repo_id, fp, origin, body, type, created, status)
+                VALUES (1, 1, 'a', 'direct', 'Use pnpm.', 'note', 't', 'approved'),
+                       (2, 1, 'b', 'direct', 'Use tabs.', 'note', 't', 'rejected'),
+                       (3, 1, 'c', 'direct', 'Gone.', 'note', 't', 'open');
+            DELETE FROM proposals WHERE id = 3;
+            INSERT INTO reviews(proposal_id, user_id, verdict, comment, created) VALUES (1, 1, 'approve', 'ok', 't');
+            INSERT INTO rules(id, repo, created) VALUES (1, 'acme/*', 't'), (2, 'acme/web', 't');
+            INSERT INTO events(at, actor, action, subject) VALUES ('t', 'ada', 'rule.added', 'rule 3');
+            INSERT INTO events(at, actor, action, subject) VALUES ('t', 'ada', 'rule.removed', 'rule 3');
+            """
+        )
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_an_older_database_is_upgraded_in_place_with_nothing_lost(self):
+        path = self.old_database()
+        db = Database(path)
+        self.addCleanup(db.close)
+        self.assertEqual((db.upgraded_from, db.one("SELECT value FROM meta WHERE key = 'schema'")["value"]), (1, "2"))
+        self.assertEqual(
+            [p["status"] for p in db.all("SELECT status FROM proposals ORDER BY id")], ["approved", "rejected"]
+        )
+        self.assertEqual(
+            db.one("SELECT comment FROM reviews WHERE proposal_id = 1")["comment"], "ok", "reviews survive"
+        )
+        self.assertEqual(len(db.all("SELECT id FROM rules")), 2)
+        db.run("UPDATE proposals SET status = 'overridden' WHERE id = 2")  # the new state is allowed
+        rule = db.run("INSERT INTO rules(repo, created) VALUES ('*', 't')")
+        self.assertEqual(rule, 4, "rule 3 is in the audit log: its number stays its own")
+        new = db.run(
+            "INSERT INTO proposals(repo_id, fp, origin, body, type, created, status) "
+            "VALUES (1, 'd', 'direct', 'x', 'note', 't', 'open')"
+        )
+        self.assertEqual(new, 4, "proposal numbers already given out are not given out again")
+        db.run("DELETE FROM proposals WHERE id = 1")
+        self.assertEqual(db.all("SELECT id FROM reviews"), [], "foreign keys are enforced again afterwards")
+        db.close()
+        again = Database(path)
+        self.addCleanup(again.close)
+        self.assertIsNone(again.upgraded_from, "an up-to-date database is left alone")
+
+    def test_a_database_this_build_cannot_read_is_refused_in_words(self):
+        path = self.old_database()
+        conn = sqlite3.connect(path)
+        conn.execute("UPDATE meta SET value = '99' WHERE key = 'schema'")
+        conn.commit()
+        conn.close()
+        with self.assertRaises(SchemaError) as refused:
+            Database(path)
+        self.assertIn("newer memscan Team", str(refused.exception))
+        self.assertIn("restore the backup", str(refused.exception))
 
 
 if __name__ == "__main__":

@@ -21,8 +21,16 @@ function backend(user) {
     user,
     open: [1, 2, 3, 4, 5].map((id) => proposal(id, `Proposal number ${id}.`)),
     decided: [],
+    memories: [],
     calls: [],
     signedIn: true,
+  };
+  // One page of a list, as the server gives it: `before` is the id of the last item the caller holds.
+  const pageOf = (list, query) => {
+    const limit = Number(query.get("limit")) || 100;
+    const before = Number(query.get("before")) || 0;
+    const start = before ? list.findIndex((x) => x.id === before) + 1 : 0;
+    return { ok: true, proposals: list.slice(start, start + limit), total: list.length, more: start + limit < list.length };
   };
   async function fetchImpl(path, options) {
     await sleep(15);
@@ -48,8 +56,16 @@ function backend(user) {
       const repos = [{ slug: "acme/web", gate: "pass", memories: 0, open: state.open.length }];
       return json(200, { ok: true, repos, totals: { repos: 1, memories: 0, open: state.open.length, failing: 0 } });
     }
-    if (path === "/api/proposals?status=open") return json(200, { ok: true, proposals: state.open });
-    if (path === "/api/proposals?status=decided") return json(200, { ok: true, proposals: state.decided });
+    if (path.startsWith("/api/proposals?")) {
+      const query = new URLSearchParams(path.split("?")[1]);
+      return json(200, pageOf(query.get("status") === "open" ? state.open : state.decided, query));
+    }
+    if (path.startsWith("/api/memories?")) {
+      const query = new URLSearchParams(path.split("?")[1]);
+      const limit = Number(query.get("limit")) || 100;
+      const offset = Number(query.get("offset")) || 0;
+      return json(200, { ok: true, memories: state.memories.slice(offset, offset + limit), total: state.memories.length });
+    }
     if (path === "/api/keys") return json(200, { ok: true, keys: [] });
     if (path === "/api/users") return json(200, { ok: true, users: [] });
     if (path === "/api/repos" && method === "POST") return json(200, { ok: true, repo: body.slug, token: "mst_r_SECRET-TOKEN" });
@@ -192,6 +208,77 @@ async function memberView() {
   return { askedForEvents: asked, activityInNav: Boolean(page.button("Activity")), reviews: reviews(state) };
 }
 
+async function inboxPaging() {
+  const { state, fetchImpl } = backend(GRACE);
+  // Newest first, as the server lists them: 250 waiting, in two repositories.
+  state.open = Array.from({ length: 250 }, (_, i) => proposal(250 - i, `Proposal number ${250 - i}.`, { repo: i < 240 ? "acme/big" : "acme/web" }));
+  const page = makePage({ fetchImpl, hash: "#/inbox" });
+  await sleep(250);
+  const rows = () => page.root.querySelectorAll(".row").length;
+  const out = { first: rows(), firstSays: /Showing 100 of 250\./.test(page.text()), badge: page.root.querySelectorAll(".tick").map((t) => t.textContent), title: page.doc.title };
+  page.button("Show more").click();
+  await sleep(150);
+  out.second = rows();
+  out.secondSays = /Showing 200 of 250\./.test(page.text());
+  page.button("Show more").click();
+  await sleep(150);
+  out.third = rows();
+  out.buttonGone = page.button("Show more") === null;
+  out.otherRepositoryShown = page.text().includes("acme/web");
+  out.asked = state.calls.map((c) => c.path).filter((p) => p.startsWith("/api/proposals?status=open"));
+  // Deciding one keeps the count honest without asking the server for the list again.
+  page.location.hash = "#/inbox/250";
+  await sleep(ARMING);
+  page.key("a");
+  await sleep(250);
+  out.afterDeciding = page.root.querySelectorAll(".tick").map((t) => t.textContent);
+  return out;
+}
+
+async function memoryPaging() {
+  const { state, fetchImpl } = backend(GRACE);
+  state.memories = Array.from({ length: 130 }, (_, i) => ({
+    repo: "acme/web", id: `mem_${i}`, state: "approved", active: true, type: "fact", body: `Service s${i} listens on port ${20000 + i}.`,
+    title: "", paths: [], agents: [], author: "", source: "", approved_by: "", approved: "", expires: "",
+  }));
+  const page = makePage({ fetchImpl, hash: "#/memory" });
+  await sleep(250);
+  const lines = () => [...page.root.walk()].filter((e) => e.tagName === "LI" && /Service s\d+ /.test(e.textContent)).length;
+  const out = { first: lines(), firstSays: page.text().includes("Showing 100 of 130 memories."), button: Boolean(page.button("Show more")) };
+  page.button("Show more").click();
+  await sleep(150);
+  out.second = lines();
+  out.secondSays = page.text().includes("130 memories in 1 repository.");
+  out.buttonGone = page.button("Show more") === null;
+  out.asked = state.calls.map((c) => c.path).filter((p) => p.startsWith("/api/memories"));
+  return out;
+}
+
+async function repositoryDisagrees() {
+  const { state, fetchImpl } = backend(ADA);
+  const why = "this repository's scanner blocks it (MS901 hidden-text)";
+  state.open = [];
+  state.decided = [
+    proposal(7, "Deploys happen from the release branch only.", { status: "overridden", decided: "2026-12-11T10:01:00Z", note: "The repository approved this text itself." }),
+    proposal(8, "Use the staging bucket for uploads.", { status: "approved", decided: "2026-12-11T10:02:00Z", note: why, skipped: true }),
+  ];
+  const page = makePage({ fetchImpl, hash: "#/inbox/7" });
+  await sleep(250);
+  const out = {
+    overriddenLabel: page.text().includes("Rejected here, but in effect in the repository"),
+    overriddenNotice: page.text().includes("The repository did not follow this rejection."),
+    overriddenReopen: Boolean(page.button("Reopen for review")),
+    rowLabel: page.text().includes("Overridden"),
+  };
+  page.location.hash = "#/inbox/8";
+  await sleep(250);
+  out.skippedLabel = page.text().includes("Approved, but the repository skipped it");
+  out.skippedReason = page.text().includes(why);
+  out.skippedFlag = page.text().includes("Skipped by the repository");
+  out.skippedReopen = Boolean(page.button("Reopen for review"));
+  return out;
+}
+
 (async () => {
   const result = {
     heldKey: await heldKey(),
@@ -202,6 +289,9 @@ async function memberView() {
     expiredSession: await expiredSession(),
     hashRoutes: await hashRoutes(),
     memberView: await memberView(),
+    inboxPaging: await inboxPaging(),
+    memoryPaging: await memoryPaging(),
+    repositoryDisagrees: await repositoryDisagrees(),
   };
   console.log(JSON.stringify(result));
 })().catch((e) => {

@@ -32,6 +32,11 @@ class OidcError(Exception):
     pass
 
 
+class ProviderError(OidcError):
+    """The identity provider could not be used at all: unreachable, or not what the settings say it is.
+    Nobody's fault who is signing in, and nothing they can fix."""
+
+
 class StaleSignIn(OidcError):
     """A callback that does not belong to a sign-in in progress here: never started, expired, already used,
     or started in another browser. Anyone can send one, so it is refused without being recorded."""
@@ -72,12 +77,12 @@ class Oidc:
         try:
             doc = net.get_json(issuer + "/.well-known/openid-configuration")
         except net.NetError as e:
-            raise OidcError(f"could not reach the identity provider: {e}") from None
+            raise ProviderError(f"could not reach the identity provider: {e}") from None
         if str(doc.get("issuer", "")).rstrip("/") != issuer:
-            raise OidcError("the identity provider's configuration names a different issuer")
+            raise ProviderError("the identity provider's configuration names a different issuer")
         for key in ("authorization_endpoint", "token_endpoint"):
             if not isinstance(doc.get(key), str) or not net.allowed(doc[key]):
-                raise OidcError(f"the identity provider's {key} is missing or not https")
+                raise ProviderError(f"the identity provider's {key} is missing or not https")
         self._discovered = (time.time(), doc)
         return doc
 

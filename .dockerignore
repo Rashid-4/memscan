@@ -1,0 +1,17 @@
+# Keep build contexts small and free of local state. Both Dockerfiles copy named paths only;
+# this stops a local database, a virtualenv or old build output from riding along with them.
+.git
+.github
+**/__pycache__
+**/*.py[cod]
+**/.venv
+**/.mypy_cache
+**/.ruff_cache
+.coverage
+htmlcov
+site/dist
+site/.cache
+**/*.sqlite3
+**/*.sqlite3-wal
+**/*.sqlite3-shm
+**/team.toml

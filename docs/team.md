@@ -38,16 +38,21 @@ The server needs Python 3.11 or newer and nothing else. It stores everything in 
 
 ```bash
 python -m pip install . ./team            # from a checkout of this repository
+cp team/team.example.toml team.toml       # then set base_url and data in it
 memscan-team --config team.toml user add ada@example.com --name "Ada Lovelace" --role admin
 memscan-team --config team.toml serve
 ```
 
-`user add` prints that person's first sign-in key, once. Copy [`team/team.example.toml`](../team/team.example.toml) to start your settings file:
+Start from [`team/team.example.toml`](../team/team.example.toml), and set at least `base_url` and `data` before the first command: the example's `data` is `/var/lib/memscan-team`, which an ordinary user cannot create, and `user add` says so and stops. Every command takes `--config`. The settings file is what says where the database is, so a command without it is refused instead of starting a second, empty database wherever it was run.
+
+`user add` prints that person's first sign-in key, once.
+
+**Signing in.** Open `base_url` in a browser, paste the sign-in key and press **Sign in**. That is all a person needs; send them the address and their key over a channel you trust. The same key works for `memscan team login` on their machine and as a bearer token for the [API](#api). With [single sign-on](#single-sign-on) set up, the page also offers **Continue with single sign-on**.
 
 | Setting | Meaning |
 | --- | --- |
-| `base_url` | The address people and CI use, such as `https://memory.example.com`. Requests for any other `Host` are refused. |
-| `data` | Directory for `team.sqlite3`. Back it up; it is the only state. |
+| `base_url` | The address people and CI use, such as `https://memory.example.com`. Requests for any other `Host` are refused (except a health check, see [Running it](#running-it)). |
+| `data` | Directory for `team.sqlite3` and its write-ahead log. A relative path starts at the settings file, not at the directory a command is run from. Back it up; it is the only state. |
 | `host`, `port` | What to listen on. Default `127.0.0.1:8770`. |
 | `trust_proxy` | Take the client address from the last entry of `X-Forwarded-For`, the one your proxy appends. Set it when, and only when, every request comes through one proxy of your own. Without it, behind a proxy, every client shares one rate limit. |
 | `[oidc]` | Single sign-on. See below. |
@@ -59,23 +64,57 @@ With Docker, from the repository root:
 
 ```bash
 docker build -f team/Dockerfile -t memscan-team .
-docker run -d -p 127.0.0.1:8770:8770 -v memscan-team-data:/data \
+docker run -d --name memscan-team -p 127.0.0.1:8770:8770 -v memscan-team-data:/data \
   -v "$PWD/team.toml:/etc/memscan-team/team.toml:ro" memscan-team
-docker exec <container> memscan-team --config /etc/memscan-team/team.toml user add ada@example.com --role admin
+docker exec memscan-team memscan-team --config /etc/memscan-team/team.toml user add ada@example.com --role admin
 ```
 
-In that `team.toml`, set `host = "0.0.0.0"` and `data = "/data"`.
+In that `team.toml`, set `host = "0.0.0.0"` and `data = "/data"`, and leave `port` at 8770: the image's health check asks there (publish it on another port with `-p` if you need to). `docker stop` sends `SIGTERM`, which stops the server cleanly.
 
-Other administration commands:
+### Administration from the command line
+
+Everything an administrator does to people and repositories in the web app can also be done on the server itself, with no account and while the server is running. Each command is written to the audit log as `cli`.
 
 ```bash
-memscan-team --config team.toml user key ada@example.com    # another sign-in key for someone
-memscan-team --config team.toml user unlink ada@example.com # let a new single sign-on identity claim the account
-memscan-team --config team.toml repo add acme/web           # connect a repository, print its CI token
-memscan-team --config team.toml audit > audit.csv           # the audit log as CSV
+memscan-team --config team.toml user list                        # everyone: role, active or disabled, number of keys
+memscan-team --config team.toml user role grace@example.com reviewer
+memscan-team --config team.toml user disable grace@example.com   # sessions end, keys are refused; 'user enable' undoes it
+memscan-team --config team.toml user key ada@example.com         # another sign-in key for someone
+memscan-team --config team.toml user keys ada@example.com        # their keys, each with a number
+memscan-team --config team.toml user revoke ada@example.com 7    # revoke key number 7; sessions it opened end
+memscan-team --config team.toml user unlink ada@example.com      # let a new single sign-on identity claim the account
+memscan-team --config team.toml repo add acme/web                # connect a repository, print its CI token
+memscan-team --config team.toml repo list
+memscan-team --config team.toml repo token acme/web              # a new CI token; the old one stops working at once
+memscan-team --config team.toml repo remove acme/web --yes       # disconnect: its proposals and reviews here are deleted
+memscan-team --config team.toml audit > audit.csv                # the audit log as CSV
 ```
 
-**Backups.** Copy the `data` directory, or run `sqlite3 team.sqlite3 ".backup backup.sqlite3"` while the server is running. Losing the database loses pending proposals, rules, people and the audit log, but no memory: everything approved is in the repositories.
+The last administrator cannot be disabled or demoted. A person is never deleted, only disabled, so that the audit log and the reviews they gave keep their name. Approval rules are managed in the web app or through the [API](#api).
+
+### Running it
+
+- **Stopping.** `SIGTERM` (what `docker stop`, Kubernetes and systemd send) and `SIGINT` (Ctrl-C) stop the server cleanly: it takes no new requests, gives the ones under way ten seconds to finish, folds the write-ahead log into `team.sqlite3`, logs one line (`memscan Team stopped (SIGTERM): every request under way had finished.`) and exits with status 0. Settings are read at start-up only: restart the server to apply a change. `SIGHUP` does not reload them; the server logs that and carries on.
+- **Start-up errors** are one line and exit status 2: a port already in use, a `host` that is not an address of the machine, a data directory that cannot be written, a database written by a newer version.
+- **Health checks.** `GET /api/health` answers `{"ok": true, "status": "ok"}` when the process is up and its database can be written to, and `503` when it cannot (a full or read-only disk). It is the one request that does not have to name the server: it is also answered when `Host` is an IP address, which is how a load balancer, Docker and a Kubernetes probe ask. A check that sends some other *name* in `Host` must be set to send `base_url`'s host instead; names are refused so that a page cannot reach the server by pointing its own domain at it.
+- **Logs** go to standard error: one line for each request (time, client address, method, path, status), a traceback for an internal error, and one line when a notification could not be delivered or single sign-on cannot reach its provider.
+
+### Backup, restore and upgrade
+
+The database is `team.sqlite3` **and** the files beside it, `team.sqlite3-wal` and `team.sqlite3-shm`. While the server runs, recent changes are in the `-wal` file and reach `team.sqlite3` only now and then. **Copying `team.sqlite3` alone while the server is running gives you an old database**: it can be missing every proposal of the last hours and still open without complaint.
+
+- **Back up while it runs** with SQLite's own online backup, which reads a consistent copy through the write-ahead log:
+
+  ```bash
+  sqlite3 /var/lib/memscan-team/team.sqlite3 ".backup '/backups/team-2026-12-12.sqlite3'"
+  ```
+
+  The result is one file that is whole. Without the `sqlite3` tool: `python3 -c "import sqlite3,sys; a=sqlite3.connect(sys.argv[1]); b=sqlite3.connect(sys.argv[2]); a.backup(b); b.close(); a.close()" team.sqlite3 backup.sqlite3`.
+- **Or stop the server first** (`SIGTERM`), then copy `team.sqlite3`. A clean stop leaves that one file complete. If `-wal` is still there (the server was killed), copy all three files together.
+- **Restore:** stop the server; move the old `team.sqlite3`, `team.sqlite3-wal` and `team.sqlite3-shm` out of the data directory (a leftover `-wal` from another database would be applied to the restored one); copy the backup in as `team.sqlite3`, readable by the server's user only; start the server. People, keys, repository tokens, rules, proposals and the audit log are as they were when the backup was taken. Sessions that were open then are valid again until they expire; decisions made since are gone from the server, but anything a repository already merged is still in the repository, and its next push tells the server so.
+- **Upgrade:** take a backup, stop the server, install the new version, start it. A database from an older version is brought up to date when the server (or any `memscan-team` command) first opens it, in one transaction, and says so on standard error: `brought the database up to date (schema 1 to 2)`. After that an older version refuses to open it (`was written by a newer memscan Team`), so **going back means restoring the backup** taken before the upgrade. Upgrade `memscan` in the repositories' CI in step with the server: the generated workflow pins the version it was written with.
+
+Losing the database loses pending proposals, rules, people and the audit log, but no memory: everything approved is in the repositories.
 
 ## Connect a repository
 
@@ -109,6 +148,10 @@ The job only runs for the default branch, even when started by hand from another
 
 The same commands work in any CI system. Set `MEMSCAN_TEAM_TOKEN` and `MEMSCAN_TEAM_URL`, run `memscan team push` and `memscan team apply` on the default branch, and commit what changed.
 
+A CI job usually checks out a commit by itself (a detached HEAD), so git cannot say which branch it is. `memscan` then goes by what the CI system says: GitHub Actions, GitLab CI, Jenkins, CircleCI, Bitbucket Pipelines, Buildkite and Azure Pipelines are understood, including their way of saying that a job is for a pull or merge request, which never counts as the default branch. Where nothing says which branch a detached checkout is, `push` and `apply` stop with an error instead of guessing; run the step only for the default branch and pass `--any-branch`.
+
+A snapshot holds at most 5000 memories and 500 entries waiting in the inbox for one repository. When a repository has more, the server says how many it left out and `memscan team push` prints it; the rest of the inbox follows with later pushes, as the first entries are decided.
+
 ### `[team]` settings
 
 ```toml
@@ -139,7 +182,7 @@ Agents can propose as they work. In the agent's MCP configuration:
 { "mcpServers": { "memory": { "command": "memscan", "args": ["serve", "--team"] } } }
 ```
 
-With `--team`, `memory_propose` sends the proposal to the server instead of writing it to the repository's inbox. If the server cannot be reached, the proposal is kept in the inbox, and reaches the server with the next push.
+With `--team`, `memory_propose` sends the proposal to the server instead of writing it to the repository's inbox. If the server cannot be reached, the proposal is kept in the inbox, and reaches the server with the next push. The same happens for someone who has not run `memscan team login` on their machine: the agent still gets its memory tools, proposals go to the inbox, and `memscan` says so once when it starts.
 
 Anyone signed in can also propose from the web app.
 
@@ -157,7 +200,7 @@ The inbox lists every open proposal, grouped by repository. Each one shows every
 If an entry changes in its repository after it was proposed (its text, its scope, anything in that list), the proposal starts again and earlier reviews are dropped. Reviews are for what is on screen, not for what it later becomes.
 
 - **Approve** records your approval. The proposal is approved when every rule that applies is met.
-- **Reject** decides at once. The reason is kept with the rejection in the repository's decision log. Once the repository has recorded it, the same text is proposed again only on request: `memscan team propose --again`, or `memscan add --again` in the repository.
+- **Reject** decides at once. The reason (up to 300 characters) is kept, whole, with the rejection in the repository's decision log. Once the repository has recorded it, the same text is proposed again only on request: `memscan team propose --again`, or `memscan add --again` in the repository.
 - Text the scanner flags at high severity or above cannot be approved. Neither can text that cannot be shown exactly as it is written, because something in it looks like a credential and is redacted, or it holds invisible characters: reviewers only approve what they can read. Reject it, or fix it in the repository.
 - A proposal has to be on screen for a moment before it can be decided, so a held key or a double click never decides the next one unread.
 - An administrator can **reopen** a decision that is not on the repository's default branch yet. The reviews are cleared, and the repository's next CI run drops the decision from its pull request.
@@ -173,9 +216,11 @@ What a proposal's state means:
 | Approved, in a pull request | CI has written it to `memscan/team-decisions`. |
 | In effect | It is on the default branch, and agents are told it. |
 | Rejected | Decided. Recorded in the repository once its pull request is merged. |
+| Rejected here, but in effect in the repository | Reviewers rejected it here, and the repository approved the same text itself (`memscan approve`, merged). Git is the source of truth, so its agents are told it. The proposal says so, and the audit log records `proposal.overridden`. Retire the memory in the repository if it should go. |
 | Withdrawn in the repository | The entry left the repository's inbox before it was approved there. |
+| Approved (or rejected), but the repository skipped it | The repository's CI could not carry the decision out, and says why: its own scanner blocks the text, the entry was edited after it was reviewed, its `second-reviewer` setting was not met. The decision is not in its pull request. It is tried again on every run, so fix the cause in the repository, or have an administrator reopen the proposal. |
 
-If a repository cannot carry a decision out, it says why and the proposal shows the reason: for example, the repository's own scanner blocks the text, or the entry was edited after it was reviewed.
+The inbox and the memory search fetch a hundred at a time. Each says how many there are in all and offers **Show more**; the number beside **Inbox** is always the number waiting, not the number fetched.
 
 ### Roles
 
@@ -193,9 +238,13 @@ A rule names repositories (`acme/web`, or a pattern such as `acme/*`), optionall
 
 A rule for a directory covers **everything an agent working in that directory is told**: memory scoped to the directory, memory with a wider or overlapping scope, and memory with no scope at all. Otherwise proposing with a wider scope would step around the rule. To require particular reviewers only for memory about one area, keep that area in its own repository, or scope the rule to the repository.
 
-The person who proposed a memory does not count towards a rule unless the rule says they may. For an entry that came from a repository's inbox, the proposer is the author the repository states, and everyone it has ever stated for that text: sending an entry again under another name does not un-say the first one. That statement is the repository's, not a verified identity. Where the separation has to hold even against someone who can write to the repository, use a rule that needs two approvals.
+A rule can only name people who can approve: reviewers and administrators who are not disabled. A rule that named anyone else could never be met, so it is refused, as is a rule with a field the server does not know (a misspelt `min_approvals` must not become a rule that needs one approval).
+
+The person who proposed a memory does not count towards a rule unless the rule says they may. Where several rules apply and one of them lets the proposer approve, their approval is taken and counts towards that rule only; the others still need someone else. For an entry that came from a repository's inbox, the proposer is the author the repository states, and everyone it has ever stated for that text: sending an entry again under another name does not un-say the first one. That statement is the repository's, not a verified identity. Where the separation has to hold even against someone who can write to the repository, use a rule that needs two approvals.
 
 Approvals are checked against the rules again each time a repository collects its decisions. If an approval no longer meets them, because an approver was disabled or is no longer a reviewer, or a stricter rule was added, the proposal goes back to review instead of to the repository.
+
+It works the other way too. When a rule is removed, or someone's role changes, every open proposal is checked again, and one whose approvals now meet its rules is approved there and then (the audit log says `its approvals now meet the rules`). Nothing waits for a review that nobody has left to give.
 
 ## Single sign-on
 
@@ -208,9 +257,12 @@ allowed_domains = ["example.com"]
 default_role = "member"
 ```
 
-Register `<base_url>/auth/oidc/callback` as the redirect URI with your provider. The server uses the authorization code flow with PKCE.
+Register `<base_url>/auth/oidc/callback` as the redirect URI with your provider, as a confidential web application (one with a client secret). The server uses the authorization code flow with PKCE and asks for the scopes `openid email profile`.
+
+The settings are checked when the server starts, as far as that is possible without asking the provider: all three of `issuer`, `client_id` and `client_secret` must be there, `issuer` must be an `https://` address, `allowed_domains` holds domain names such as `example.com`, and an `[oidc]` table with nothing in it is an error, not single sign-on switched off. What can only be found out by asking (the provider is unreachable, or is not the issuer it says) shows the person a failed sign-in and puts a line in the server's log: `memscan-team: single sign-on is not working: ...`.
 
 - With `allowed_domains`, anyone the provider vouches for in those domains is added on first sign-in with `default_role` (`member` or `reviewer`; administrators are always made by hand).
+- `allowed_domains` is also a limit: nobody outside those domains signs in through the provider, **including someone an administrator added by hand**. A contractor with another address signs in with a sign-in key. This is deliberate. With a provider that many organisations share (Google, Microsoft), the domain list is the only thing that says which of its accounts are yours, and an account added by hand must not be a way around it.
 - Without it, only people an administrator has already added can sign in.
 - The provider has to say the address is verified (`email_verified: true`). Some providers never send that claim, Microsoft Entra ID among them; for those set `require_verified_email = false`, and only where people cannot choose their own address.
 - After the first sign-in, an account belongs to that identity at the provider (its issuer and subject), not to whoever later holds the address. If someone's identity is recreated, an administrator runs `memscan-team user unlink EMAIL`.
@@ -239,7 +291,7 @@ With a secret, each delivery carries `X-Memscan-Signature: sha256=<hex>`, the HM
 
 ## The audit log
 
-Every sign-in, failed sign-in, proposal, review, decision, push, rule change, key and role change is recorded with who did it and when. Rows are only ever added. It names everyone on the server, so only administrators can read it: under **Activity**, as a CSV export there, or with `memscan-team audit`. Cells that a spreadsheet would run as a formula are neutralised in the export.
+Every sign-in, failed sign-in, proposal, review, decision, push, rule change, key and role change is recorded with who did it and when. That includes proposals that arrive from a repository's inbox with a push (`proposal.created`, by `ci:<repository>`), decisions the server takes itself (`system`), and everything done with `memscan-team` on the server (`cli`). A failed sign-in records the address it came from (the connection's, or the one your proxy reports with `trust_proxy`) and, when the key exists but its owner is disabled, whose key it was; a key is never written down. Proposals and rules keep their numbers for ever: `#12` and `rule 3` always mean the same thing, also after they are gone. Rows are only ever added. It names everyone on the server, so only administrators can read it: under **Activity**, as a CSV export there, or with `memscan-team audit`. Cells that a spreadsheet would run as a formula are neutralised in the export.
 
 ## What the repository checks
 
@@ -287,7 +339,34 @@ The CLI uses a small JSON API. Send `Authorization: Bearer <token>`.
 | `POST /api/v1/repos/{repo}/applied` | that repository's | Report what CI applied and what it skipped, with reasons. |
 | `GET /api/health` | none | Liveness. |
 
-The web app uses `/api/...` routes with the session cookie. They accept a person's sign-in key as a bearer token too, for scripting; a repository token is refused there. `/api/events` and `/api/events.csv` are for administrators.
+A token that no longer works is told why: a repository token that was replaced or whose repository was disconnected, a sign-in key that was revoked or whose account is disabled. The answer goes by the kind of token that was sent, never by whether it once existed.
+
+The web app uses `/api/...` routes with the session cookie. They accept a person's sign-in key as a bearer token too, for scripting; a repository token is refused there.
+
+| Request | Who | Purpose |
+| --- | --- | --- |
+| `POST /api/session` `{"key": "..."}` | anyone | Sign in a browser: sets the session cookie and returns `csrf`. `DELETE` signs out. |
+| `GET /api/overview` | any person | Every repository with its scan state and counts. |
+| `GET /api/proposals?status=&repo=&limit=&before=` | any person | One page of proposals, newest first, with `total` and `more`. `status` is `open` (the default), `decided`, `all` or one state; `limit` is at most 200; `before` is the id of the last proposal already fetched. |
+| `GET /api/proposals/{id}` | any person | One proposal. |
+| `POST /api/proposals/{id}/review` `{"verdict": "approve" or "reject", "comment": "..."}` | reviewer | Record a review. |
+| `POST /api/proposals/{id}/reopen` `{}` | administrator | Undo a decision that is not on the default branch yet. |
+| `GET /api/memories?q=&repo=&limit=&offset=` | any person | One page of the memory in effect that matches, with `total`. |
+| `GET /api/repos/{repo}` | any person | One repository: its memory, scan findings, agent files and MCP servers. |
+| `POST /api/repos` `{"slug": "acme/web"}` | administrator | Connect a repository; returns its token once. |
+| `POST /api/repos/{repo}/token` `{}` | administrator | A new token; the old one stops working. |
+| `DELETE /api/repos/{repo}` | administrator | Disconnect it; its proposals and reviews are deleted. |
+| `GET /api/rules` | any person | The approval rules. |
+| `POST /api/rules` `{"repo", "path", "reviewers", "min_approvals", "allow_self", "note"}` | administrator | Add a rule. |
+| `DELETE /api/rules/{id}` | administrator | Remove a rule. To change one, remove it and add it again. |
+| `GET /api/users` | administrator | Everyone, with role, state and number of keys. |
+| `POST /api/users` `{"email", "name", "role"}` | administrator | Add a person; returns their first key once. |
+| `POST /api/users/{id}` `{"role": ...}` or `{"disabled": true}` | administrator | Change a role, disable or enable. |
+| `POST /api/users/{id}/keys` `{"label": "..."}` | that person, or an administrator | A new sign-in key, returned once. |
+| `GET /api/keys`, `DELETE /api/keys/{id}` | any person | Your own keys; revoke one. An administrator may revoke anyone's by its number (`memscan-team user keys EMAIL` lists them). |
+| `GET /api/events?limit=&before=`, `GET /api/events.csv` | administrator | The audit log, and its export. |
+
+With a bearer token nothing else is needed. With the session cookie, as a browser sends it, every request that changes something must also carry the header `X-Memscan-CSRF` with the `csrf` value that `POST /api/session` (or `GET /api/config`) returned, and must come from the server's own origin. A request body is JSON with `Content-Type: application/json`; `{}` where there is nothing to say. Errors are `{"ok": false, "error": "..."}` with a fitting status, also for a method the server does not support.
 
 ## Limits
 
@@ -295,3 +374,5 @@ The web app uses `/api/...` routes with the session cookie. They accept a person
 - Decisions reach a repository when its CI next runs: within half an hour with the generated workflow, or at once with **Run workflow**.
 - The server shows a repository as of its last push from the default branch.
 - GitHub Actions is the only CI the generated workflow targets. The commands themselves work anywhere.
+- Everyone who can sign in can read every repository's memory, proposals and scan findings, and any reviewer can reject in any repository. There is no access control per repository yet.
+- Reviewers approve or reject; they cannot edit a proposal. Fix the text in the repository, or propose it again.

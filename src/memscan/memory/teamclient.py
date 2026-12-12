@@ -42,6 +42,7 @@ MAX_FINDINGS = 200
 MAX_DECISIONS = 5000
 MAX_BATCH = 200  # proposals per request
 MAX_GHOSTS = 200  # rejections of text this repository never held, recorded in one run
+MAX_REASON = 300  # a reviewer's reason for a rejection: what the server takes and what the decision log keeps
 DEADLINE = 120.0  # seconds for one call, however slowly the answer arrives
 ENV_TOKEN = "MEMSCAN_TEAM_TOKEN"  # noqa: S105  (the name of an environment variable, not a secret)
 ENV_URL = "MEMSCAN_TEAM_URL"
@@ -223,13 +224,69 @@ class Client:
 # --- push -----------------------------------------------------------------------------------------------
 
 
+# How each CI system says which branch it is building. A CI job usually has a detached HEAD, so git cannot
+# say; the CI's own word is the only one there is. Jenkins' names are plain enough to be someone's own
+# variables, so they are only read where Jenkins says it is running.
+_CI_BRANCH = (
+    "GITHUB_HEAD_REF",  # GitHub Actions, on a pull request: the branch it comes from
+    "GITHUB_REF_NAME",  # GitHub Actions
+    "CI_COMMIT_BRANCH",  # GitLab CI, on a branch
+    "CI_COMMIT_REF_NAME",  # GitLab CI, otherwise: a tag, or a merge request's branch
+    "CIRCLE_BRANCH",  # CircleCI
+    "BITBUCKET_BRANCH",  # Bitbucket Pipelines
+    "BUILDKITE_BRANCH",  # Buildkite
+    "BUILD_SOURCEBRANCH",  # Azure Pipelines: 'refs/heads/main'
+)
+_JENKINS_BRANCH = ("BRANCH_NAME", "GIT_BRANCH")  # multibranch ('PR-12' for a change); git plugin ('origin/main')
+# Set, and not to one of the values beside it, when the job is building a pull or merge request.
+_CI_CHANGE = (
+    ("GITHUB_HEAD_REF", ("",)),
+    ("CI_MERGE_REQUEST_IID", ("",)),  # GitLab CI
+    ("CIRCLE_PULL_REQUEST", ("",)),  # CircleCI
+    ("BITBUCKET_PR_ID", ("",)),  # Bitbucket Pipelines
+    ("BUILDKITE_PULL_REQUEST", ("", "false")),  # Buildkite
+    ("SYSTEM_PULLREQUEST_PULLREQUESTID", ("",)),  # Azure Pipelines
+)
+
+
+def _jenkins() -> bool:
+    return bool(os.environ.get("JENKINS_URL") or os.environ.get("JENKINS_HOME"))
+
+
+def building_a_change() -> bool:
+    """True if the CI says this job is for a pull or merge request, whatever its branch is called."""
+    if os.environ.get("GITHUB_EVENT_NAME", "").startswith("pull_request"):
+        return True
+    if os.environ.get("CI_PIPELINE_SOURCE", "") == "merge_request_event":
+        return True
+    if _jenkins() and os.environ.get("CHANGE_ID", "").strip():
+        return True
+    return any(os.environ.get(name, "").strip().lower() not in ignore for name, ignore in _CI_CHANGE)
+
+
 def current_branch(root: Path) -> str:
     """The branch being built: CI's own account of it, else what git says. Empty if neither knows."""
-    branch = os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME", "")
+    branch = ""
+    for name in (*_CI_BRANCH, *(_JENKINS_BRANCH if _jenkins() else ())):
+        branch = os.environ.get(name, "").strip()
+        if branch:
+            # Azure gives the whole ref; anything but a branch (a tag, a pull request) stays as it is,
+            # so it can never be taken for the default branch.
+            branch = branch.removeprefix("refs/heads/") if name == "BUILD_SOURCEBRANCH" else branch
+            branch = branch.removeprefix("origin/") if name == "GIT_BRANCH" else branch
+            break
     if not branch:
         with contextlib.suppress(gitutil.GitError):
             branch = gitutil.run(["rev-parse", "--abbrev-ref", "HEAD"], root).decode("utf-8", "replace").strip()
     return "" if branch == "HEAD" else branch[:200]
+
+
+def detached(root: Path) -> bool:
+    """True if this is a git checkout that is on no branch: a commit checked out by itself."""
+    try:
+        return gitutil.run(["rev-parse", "--abbrev-ref", "HEAD"], root).decode("utf-8", "replace").strip() == "HEAD"
+    except gitutil.GitError:
+        return False
 
 
 def _commit(root: Path) -> str:
@@ -430,7 +487,7 @@ def _apply_one(store: Store, d: dict[str, Any], out: Applied, dry_run: bool) -> 
             # away, even when what is being rejected is a stray copy in the inbox.
             raise _Skip("this text is approved in the repository; retire it there if it should go")
         by = _people(re.split(r"[,;]", _text(d, "decided_by"))) or "memscan Team"
-        reason = inline(_text(d, "reason"), 200)
+        reason = inline(_text(d, "reason"), MAX_REASON)
         if entry is not None:
             if not dry_run:
                 store.reject(entry, reason, by=by, at=at)

@@ -17,8 +17,13 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import socket
 import stat
 import subprocess
+import sys
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,7 +34,17 @@ from ..engine import scan_files
 from ..models import AgentFile, Finding
 from ..textutil import visible
 from . import entry as entry_mod
-from .entry import MAX_BODY, MAX_FILE_BYTES, Entry, Problem, fingerprint, normalize_body, today
+from .entry import (
+    EMPTY_FINGERPRINT,
+    MAX_BODY,
+    MAX_FILE_BYTES,
+    Entry,
+    Problem,
+    fingerprint,
+    has_words,
+    normalize_body,
+    today,
+)
 from .gitutil import git_exe
 
 STORE_DIR = ".memory"
@@ -45,6 +60,13 @@ DISMISSED = ("rejected", "retired", "superseded")
 APPROVING = ("approved", "renewed")
 LOCK = "sources.lock"
 LOCK_VERSION = 1
+# One command changes a store at a time. The lock is a file that exists only while a command is writing;
+# its name keeps it out of every listing memscan makes (it is not an entry and not an agent file).
+WRITE_LOCK = ".write.lock"
+LOCK_WAIT = 10.0  # seconds a command waits for another one to finish
+LOCK_STALE = 600.0  # a lock this old was left by a command that was killed
+_LOCK_UNSIGNED = 5.0  # a lock file with no owner written in it is given this long to get one
+_LOCK_POLL = 0.05
 _DECISION_KEYS = ("at", "by", "decision", "fp", "id", "reason", "source")
 _BINARY = getattr(os, "O_BINARY", 0)  # Windows: never translate line endings in entry files or the log
 
@@ -242,8 +264,69 @@ def parse_decisions(raw: bytes) -> list[dict[str, str]]:
 
 def approvals_in(records: list[dict[str, str]]) -> dict[str, str]:
     """fingerprint -> id for every text whose latest decision approves it."""
-    latest = {rec["fp"]: rec for rec in records if rec["fp"]}
+    latest = {rec["fp"]: rec for rec in records if _names_a_text(rec["fp"])}
     return {fp: rec["id"] for fp, rec in latest.items() if rec["decision"] in APPROVING}
+
+
+def _names_a_text(fp: str) -> bool:
+    """False for no fingerprint and for the fingerprint of nothing, which older versions could record for
+    an entry with no text. It matches every blank line, so it is never taken as a decision about a memory."""
+    return bool(fp) and fp != EMPTY_FINGERPRINT
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:32]
+
+
+def _name(e: Entry) -> str:
+    """What to call an entry in a message: its id, or its file when it has none."""
+    return e.id or Path(e.rel).name or "this entry"
+
+
+def _pid_alive(pid: int) -> bool:
+    """Is a process with this id running on this machine? When that cannot be told, the answer is yes: a
+    lock is then only taken over once it is old."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        # os.kill would end the process there, so the system is asked instead.
+        try:
+            import ctypes  # noqa: PLC0415  (only Windows needs it)
+            from ctypes import wintypes  # noqa: PLC0415
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return bool(ctypes.get_last_error() != 87)  # 87: there is no such process
+            try:
+                code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return True
+                return bool(code.value == 259)  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    else:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True  # it exists and belongs to someone else
+        return True
+
+
+@dataclass(frozen=True)
+class _Holder:
+    """What a lock file says about the command that made it."""
+
+    raw: bytes
+    pid: int | None
+    host: str
+    age: float
 
 
 def _now() -> str:
@@ -270,6 +353,7 @@ class Store:
         self.shared_ok: set[str] = set()  # shared sources whose files match the lock
         self._me: str | None = None
         self._by_fp: dict[str, Entry] | None = None
+        self._lock_depth = 0  # how many times this object holds the write lock (it is taken once)
         self.load()
 
     # --- Setup and loading ----------------------------------------------------------------------------
@@ -289,6 +373,8 @@ class Store:
             ("README.md", _README),
             # Two branches that each record a decision append different lines; union keeps both.
             (".gitattributes", f"{DECISIONS} merge=union\n"),
+            # The write lock exists only while a command runs; one left by a killed command must not be committed.
+            (".gitignore", f"{WRITE_LOCK}\n"),
             (f"{INBOX}/.gitkeep", ""),
             (f"{ENTRIES}/.gitkeep", ""),
         ):
@@ -377,7 +463,9 @@ class Store:
                     self.warnings.append(f"could not read {rel}: {err.strerror or err}")
                     continue
                 text = raw.decode("utf-8", "replace")
-                out.append(entry_mod.parse(text, state=state, rel=rel, path=Path(item.path)))
+                e = entry_mod.parse(text, state=state, rel=rel, path=Path(item.path))
+                e.disk = _digest(raw)
+                out.append(e)
         return out
 
     def _read_shared(self) -> list[Entry]:
@@ -425,6 +513,147 @@ class Store:
                 )
         return out
 
+    # --- One writer at a time ---------------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def locked(self, wait: float | None = None) -> Iterator[None]:
+        """Hold the store's write lock. Every command that changes the store takes it, so two of them never
+        work from the same picture of the disk: the second waits (up to `wait` seconds), then loads the store
+        as the first left it. Take it before load() to act on what is really there. Reading needs no lock.
+
+        The lock is a file created exclusively, holding the process id. It is removed on every way out of
+        the block, and one left behind by a command that was killed is taken over."""
+        if self._lock_depth:
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+            return
+        token = self._take_lock(LOCK_WAIT if wait is None else wait)
+        self._lock_depth = 1
+        try:
+            yield
+        finally:
+            self._lock_depth = 0
+            self._drop_lock(token)
+
+    def _lock_holder(self, path: Path) -> _Holder | None:
+        """Who holds the lock, or None if it has just been released."""
+        try:
+            st = path.lstat()
+        except OSError:
+            return None
+        now = time.time()
+        age = max(0.0, now - st.st_mtime)
+        raw = read_small_file(path, 512) if stat.S_ISREG(st.st_mode) else None
+        if raw is None:
+            return _Holder(b"", None, "", age)  # not a plain file, or unreadable: nobody's lock
+        parts = raw.decode("utf-8", "replace").split()
+        pid = int(parts[0]) if parts and parts[0].isdigit() and len(parts[0]) < 12 else None
+        # The lock also says when it was taken. A lock that a killed command left behind and that was then
+        # committed looks new in every checkout, going by the file's date; going by its own, it is old.
+        if len(parts) > 2 and parts[2].isdigit() and len(parts[2]) < 12 and int(parts[2]) <= now:
+            age = max(age, now - int(parts[2]))
+        return _Holder(raw, pid, parts[1] if len(parts) > 1 else "", age)
+
+    @staticmethod
+    def _abandoned(holder: _Holder) -> bool:
+        """True when the command that took the lock can no longer be running."""
+        if holder.age > LOCK_STALE:
+            return True
+        if holder.pid is None:
+            return holder.age > _LOCK_UNSIGNED
+        if holder.host == socket.gethostname():
+            return not _pid_alive(holder.pid)
+        return False
+
+    def _take_lock(self, wait: float) -> bytes:
+        if not _is_real_dir(self.dir):
+            raise StoreError(f"{STORE_DIR} is not a directory; refusing to write through it")
+        path = self.dir / WRITE_LOCK
+        token = f"{os.getpid()} {socket.gethostname()} {int(time.time())} {secrets.token_hex(8)}\n".encode()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY | getattr(os, "O_NOFOLLOW", 0)
+        deadline = time.monotonic() + max(wait, 0.0)
+        grace = time.monotonic() + 1.0
+        while True:
+            try:
+                fd = os.open(path, flags, 0o644)
+            except OSError as err:
+                holder = self._lock_holder(path)
+                if holder is None:
+                    if isinstance(err, FileExistsError):
+                        continue  # released between the two looks: try again at once
+                    if os.name == "nt" and isinstance(err, PermissionError) and time.monotonic() < grace:
+                        time.sleep(_LOCK_POLL)  # Windows says this while a lock that was just released goes away
+                        continue
+                    reason = err.strerror or str(err)
+                    raise StoreError(f"{STORE_DIR} cannot be written to ({reason}); nothing was changed") from None
+                if self._abandoned(holder):
+                    # Remove it only if it is still the file that was judged: another command may have taken
+                    # the lock over in the meantime, and its lock must stay.
+                    again = self._lock_holder(path)
+                    if again is not None and again.raw == holder.raw:
+                        with contextlib.suppress(OSError):
+                            path.unlink()
+                    if not os.path.lexists(path):
+                        continue
+                if time.monotonic() >= deadline:
+                    who = f" (process {holder.pid})" if holder.pid is not None else ""
+                    raise StoreError(
+                        f"another memscan command is changing this memory store{who} and has not finished; "
+                        f"run this again in a moment. If none is running, delete {STORE_DIR}/{WRITE_LOCK}"
+                    ) from None
+                time.sleep(_LOCK_POLL)
+                continue
+            try:
+                os.write(fd, token)
+            finally:
+                os.close(fd)
+            return token
+
+    def _drop_lock(self, token: bytes) -> None:
+        path = self.dir / WRITE_LOCK
+        for _ in range(20):  # Windows can refuse for a moment while a scanner has the file open
+            holder = self._lock_holder(path)
+            if holder is None or holder.raw != token:
+                return  # already gone, or taken over as abandoned: that one is not ours to remove
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                return
+            except OSError:
+                time.sleep(_LOCK_POLL)
+            else:
+                return
+
+    @contextlib.contextmanager
+    def _changing(self) -> Iterator[Store]:
+        """Hold the lock for one change, and yield the store to check that change against.
+
+        A command that took the lock before it loaded the store sees the disk as it is, and gets this
+        object back. Any other caller loaded earlier, and another command may have decided something since:
+        it gets a fresh reading of the disk, and its own record of decisions is read again."""
+        if self._lock_depth:
+            with self.locked():
+                yield self
+            return
+        with self.locked():
+            self._read_decisions()
+            yield Store(self.root, self.settings)
+
+    def _still_as_loaded(self, e: Entry, now: Store) -> None:
+        """Refuse to act on an entry that another command moved, removed or rewrote after it was loaded."""
+        if now is self or e.path is None:
+            return
+        current = next((x for x in (*now.inbox, *now.approved, *now.shared) if x.path == e.path), None)
+        if current is None:
+            if os.path.lexists(e.path):
+                return  # it is there but no longer a plain entry file: the checks further on refuse it
+            raise StoreError(f"{_name(e)} was moved or removed by another memscan command; run this again")
+        if e.disk and current.disk != e.disk:
+            raise StoreError(f"{_name(e)} changed on disk while this command was running; run this again")
+
     # --- Queries --------------------------------------------------------------------------------------
 
     def is_approved(self, e: Entry) -> bool:
@@ -452,20 +681,32 @@ class Store:
         to particular agents."""
         return [e for e in self.renderable() if e.loads_for(agent, path)]
 
+    def searchable(self, agent: str | None = None) -> list[Entry]:
+        """Everything an agent may be told somewhere in the repository: as loaded(), with memory for every
+        path scope included. A search has to find a memory before anyone knows which path it is about."""
+        return [e for e in self.renderable() if not e.agents or (agent is not None and agent in e.agents)]
+
     def find(self, ref: str) -> Entry:
-        """An entry by id, unique id prefix, or file name."""
+        """An entry by id, unique id prefix, or file name. Ids are matched whatever their case."""
         ref = ref.strip()
+        if not ref:
+            raise StoreError("give the id of a memory (see 'memscan list --all')")
+        folded = ref.casefold()
         everything = [*self.inbox, *self.approved, *self.shared]
-        exact = [e for e in everything if ref in (e.id, e.rel, Path(e.rel).name)]
+        exact = [e for e in everything if ref in (e.rel, Path(e.rel).name) or (e.id and folded == e.id.casefold())]
         if len(exact) == 1:
             return exact[0]
-        short = ref.removeprefix("mem_")
+        short = folded.removeprefix("mem_")
+        named = [e for e in everything if e.id and e.id.casefold().removeprefix("mem_").startswith(short)]
         if len(short) >= 4:
-            matches = [e for e in everything if e.id.removeprefix("mem_").startswith(short)]
-            if len(matches) == 1:
-                return matches[0]
-            if len(matches) > 1:
-                raise StoreError(f"'{_one_line(ref, 40)}' matches {len(matches)} entries; use more of the id")
+            if len(named) == 1:
+                return named[0]
+            if len(named) > 1:
+                raise StoreError(f"'{_one_line(ref, 40)}' matches {len(named)} entries; use more of the id")
+        elif short and named:
+            raise StoreError(
+                f"'{_one_line(ref, 40)}' is too short to pick a memory; give at least 4 characters of its id"
+            )
         raise StoreError(f"no memory with the id '{_one_line(ref, 40)}' (see 'memscan list --all')")
 
     def by_fingerprint(self) -> dict[str, Entry]:
@@ -474,7 +715,8 @@ class Store:
         if self._by_fp is None:
             self._by_fp = {}
             for e in (*self.inbox, *self.approved, *self.shared):
-                self._by_fp.setdefault(e.fingerprint, e)
+                if e.fingerprint != EMPTY_FINGERPRINT:  # an entry with no text is nobody's twin
+                    self._by_fp.setdefault(e.fingerprint, e)
         return self._by_fp
 
     def findings_for(self, e: Entry) -> list[Finding]:
@@ -488,7 +730,7 @@ class Store:
 
     def _read_decisions(self) -> None:
         records = self.decisions()
-        latest = {rec["fp"]: rec for rec in records if rec["fp"]}
+        latest = {rec["fp"]: rec for rec in records if _names_a_text(rec["fp"])}
         self.dismissed = {fp: rec for fp, rec in latest.items() if rec["decision"] in DISMISSED}
         self.approvals = approvals_in(records)
 
@@ -507,7 +749,8 @@ class Store:
         return parse_decisions(raw)
 
     def _log_path(self) -> Path:
-        """The decision log, checked to be something that can safely be appended to."""
+        """The decision log, checked to be something a record can be appended to. Every change calls this
+        before it touches a file, so a decision that cannot be recorded changes nothing."""
         path = self.dir / DECISIONS
         if os.path.lexists(path) and not stat.S_ISREG(path.lstat().st_mode):
             raise StoreError(f"{STORE_DIR}/{DECISIONS} is not a regular file; refusing to write to it")
@@ -519,31 +762,64 @@ class Store:
                     f"{STORE_DIR}/{DECISIONS} has reached its {MAX_LOG_BYTES // (1024 * 1024)} MB limit; "
                     "nothing was changed"
                 )
+        if os.path.lexists(path):
+            # Open it the way the record will be written. A log that is read-only fails here, not after
+            # an entry has been moved or deleted. (A log that does not exist yet is created in a directory
+            # the write lock has just shown to be writable.)
+            try:
+                os.close(os.open(path, os.O_WRONLY | os.O_APPEND | _BINARY))
+            except OSError as err:
+                reason = err.strerror or str(err)
+                raise StoreError(
+                    f"{STORE_DIR}/{DECISIONS} cannot be written to ({reason}); nothing was changed"
+                ) from None
         return path
 
+    @staticmethod
+    def _ends_a_line(path: Path) -> bool:
+        """True if the next record can be appended as it is: the log is missing, empty or ends in a newline."""
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    return True
+                fh.seek(-1, os.SEEK_END)
+                return fh.read(1) == b"\n"
+        except OSError:
+            return True
+
     def _log(self, decision: str, e: Entry, reason: str = "", by: str | None = None, at: str | None = None) -> None:
+        # An entry with no text has no fingerprint to speak of: the decision is recorded for its id alone.
+        fp = e.fingerprint if _names_a_text(e.fingerprint) else ""
         rec = {
             "at": at or _now(),
             "by": by or self.me,
             "decision": decision,
-            "fp": e.fingerprint,
+            "fp": fp,
             "id": e.id,
             "reason": _one_line(reason, 300),
             "source": _one_line(e.source, 80),
         }
         line = (json.dumps(rec, ensure_ascii=True, sort_keys=True) + "\n").encode()
-        path = self._log_path()
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | _BINARY, 0o644)
-        try:
-            os.write(fd, line)  # one small O_APPEND write: concurrent writers never interleave
-        finally:
-            os.close(fd)
-        self.dismissed.pop(e.fingerprint, None)
-        self.approvals.pop(e.fingerprint, None)
+        with self.locked():
+            path = self._log_path()
+            # A log that lost its final newline (an editor, a merge resolved by hand, a cut-off write) would
+            # have this record glued to its last line, and then neither could be read. Start a new line.
+            if not self._ends_a_line(path):
+                line = b"\n" + line
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | _BINARY, 0o644)
+            try:
+                os.write(fd, line)  # one small O_APPEND write: concurrent writers never interleave
+            finally:
+                os.close(fd)
+        if not fp:
+            return
+        self.dismissed.pop(fp, None)
+        self.approvals.pop(fp, None)
         if decision in DISMISSED:
-            self.dismissed[e.fingerprint] = rec
+            self.dismissed[fp] = rec
         elif decision in APPROVING:
-            self.approvals[e.fingerprint] = e.id
+            self.approvals[fp] = e.id
 
     # --- Writing --------------------------------------------------------------------------------------
 
@@ -570,13 +846,13 @@ class Store:
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            e.path, e.rel = target, f"{STORE_DIR}/{sub}/{name}"
+            e.path, e.rel, e.disk = target, f"{STORE_DIR}/{sub}/{name}", _digest(data)
             return target
         raise StoreError(f"could not find a free file name for {e.id} in {STORE_DIR}/{sub}")
 
-    def _unique_id(self, body: str) -> str:
+    def _unique_id(self, body: str, now: Store | None = None) -> str:
         base = entry_mod.new_id(body)
-        used = {e.id for e in (*self.inbox, *self.approved, *self.shared)}
+        used = {e.id for s in (self, now or self) for e in (*s.inbox, *s.approved, *s.shared)}
         candidate, n = base, 1
         while candidate in used:
             n += 1
@@ -610,58 +886,64 @@ class Store:
         body = normalize_body(text)
         if not body:
             return Outcome("invalid", detail="the text is empty")
+        if not has_words(body):
+            # Text of dots and dashes has the fingerprint of nothing, which every blank line shares.
+            return Outcome("invalid", detail="the text has no words in it")
         if len(body) > MAX_BODY:
             return Outcome("invalid", detail=f"the text is {len(body)} characters; keep a memory under {MAX_BODY}")
-        fp = fingerprint(body)
-        existing = self.by_fingerprint().get(fp)
-        if existing is not None:
-            where = {"proposed": "waiting in the inbox", "approved": "already approved", "shared": "shared"}
-            return Outcome("duplicate", existing, f"{where[existing.state]} as {existing.id}")
-        if fp in self.dismissed and not again:
-            rec = self.dismissed[fp]
-            why = f": {rec['reason']}" if rec["reason"] else ""
-            return Outcome(
-                "dismissed", detail=f"{rec['decision']} on {rec['at'][:10]} by {rec['by'] or 'someone'}{why}"
-            )
-        if len(self.inbox) >= MAX_INBOX:
-            return Outcome("invalid", detail=f"the inbox already holds {MAX_INBOX} proposals; review them first")
+        # A dry run writes nothing and needs no lock. Anything else is checked against the disk as it is
+        # now: another command may have added, approved or rejected this very text a moment ago.
+        with contextlib.nullcontext(self) if dry_run else self._changing() as now:
+            fp = fingerprint(body)
+            existing = self.by_fingerprint().get(fp) or now.by_fingerprint().get(fp)
+            if existing is not None:
+                where = {"proposed": "waiting in the inbox", "approved": "already approved", "shared": "shared"}
+                return Outcome("duplicate", existing, f"{where[existing.state]} as {existing.id}")
+            if fp in self.dismissed and not again:
+                rec = self.dismissed[fp]
+                why = f": {rec['reason']}" if rec["reason"] else ""
+                return Outcome(
+                    "dismissed", detail=f"{rec['decision']} on {rec['at'][:10]} by {rec['by'] or 'someone'}{why}"
+                )
+            if max(len(self.inbox), len(now.inbox)) >= MAX_INBOX:
+                return Outcome("invalid", detail=f"the inbox already holds {MAX_INBOX} proposals; review them first")
 
-        # `created` is given when the proposal was made somewhere else, on a known day: carrying a Team
-        # server's decision out twice then writes the same bytes twice.
-        made = entry_mod.parse_date(created) if created else None
-        made = made or today()
-        if not expires and self.settings.expire_after:
-            expires = (made + dt.timedelta(days=self.settings.expire_after)).isoformat()
-        e = Entry(
-            id=self._unique_id(body),
-            body=body,
-            type=type,
-            created=made.isoformat(),
-            author=_one_line(author if author is not None else self.me),
-            source=_one_line(source, 80),
-            session=_one_line(session, 80),
-            origin=_one_line(origin, 200),
-            evidence=_one_line(evidence, 300),
-            paths=tuple(paths),
-            agents=tuple(agents),
-            tags=tuple(tags),
-            expires=expires,
-            supersedes=tuple(supersedes),
-            state="proposed",
-        )
-        problems = entry_mod.validate(e)
-        if problems:
-            return Outcome("invalid", detail=problems[0].message)
-        if len(entry_mod.dump(e).encode("utf-8", "replace")) > MAX_FILE_BYTES:
-            return Outcome("invalid", detail=f"the entry would be larger than {MAX_FILE_BYTES // 1024} KB")
-        findings = self.findings_for(e)
-        if self.blocking(findings) and not allow_flagged:
-            return Outcome("blocked", e, findings=findings)
-        if not dry_run:
-            self._place(INBOX, e)
-        self.inbox.append(e)  # also in a dry run, so a repeat later in the same batch counts as one
-        self.by_fingerprint().setdefault(fp, e)
-        return Outcome("added", e, findings=findings)
+            # `created` is given when the proposal was made somewhere else, on a known day: carrying a Team
+            # server's decision out twice then writes the same bytes twice.
+            made = entry_mod.parse_date(created) if created else None
+            made = made or today()
+            if not expires and self.settings.expire_after:
+                expires = (made + dt.timedelta(days=self.settings.expire_after)).isoformat()
+            e = Entry(
+                id=self._unique_id(body, now),
+                body=body,
+                type=type,
+                created=made.isoformat(),
+                author=_one_line(author if author is not None else self.me),
+                source=_one_line(source, 80),
+                session=_one_line(session, 80),
+                origin=_one_line(origin, 200),
+                evidence=_one_line(evidence, 300),
+                paths=tuple(paths),
+                agents=tuple(agents),
+                tags=tuple(tags),
+                expires=expires,
+                supersedes=tuple(supersedes),
+                state="proposed",
+            )
+            problems = entry_mod.validate(e)
+            if problems:
+                return Outcome("invalid", detail=problems[0].message)
+            if len(entry_mod.dump(e).encode("utf-8", "replace")) > MAX_FILE_BYTES:
+                return Outcome("invalid", detail=f"the entry would be larger than {MAX_FILE_BYTES // 1024} KB")
+            findings = self.findings_for(e)
+            if self.blocking(findings) and not allow_flagged:
+                return Outcome("blocked", e, findings=findings)
+            if not dry_run:
+                self._place(INBOX, e)
+            self.inbox.append(e)  # also in a dry run, so a repeat later in the same batch counts as one
+            self.by_fingerprint().setdefault(fp, e)
+            return Outcome("added", e, findings=findings)
 
     def approve(
         self, e: Entry, *, allow_flagged: bool = False, by: str | None = None, at: str | None = None
@@ -670,104 +952,163 @@ class Store:
         entry already in entries/ whose text has no approval on record (it was edited, or put there by
         hand). `by` names the approvers ('; ' between them) and `at` the time, when the decision was made
         elsewhere, such as on a memscan Team server; otherwise it is whoever is running the command, now.
-        Returns the entries it superseded."""
+        Returns the entries it superseded.
+
+        Text that is already approved under another entry is refused: approval is recorded per text, so a
+        second approval would take the first entry's away."""
         who = _one_line(by, 300) if by else self.me
         stamp = at[:10] if at else today().isoformat()
-        again = e.state == "approved" and not self.is_approved(e)
-        if e.state != "proposed" and not again:
-            raise StoreError(f"{e.id} is {'already approved' if e.state == 'approved' else 'not waiting in the inbox'}")
-        if e.problems:
-            raise StoreError(f"{e.rel}: {e.problems[0].message}; fix it before approving")
-        approvers = [p.strip() for p in who.split(";") if p.strip()]
-        if self.settings.second_reviewer and (not e.author or all(same_person(p, e.author) for p in approvers)):
-            whom = f"by the approver ({e.author})" if e.author else "by nobody on record"
-            raise StoreError(f"{e.id} was proposed {whom}; this store requires a second reviewer to approve it")
-        # Scan the entry as it will be written, approver included: that name can come from somewhere else.
-        unstamped = (e.approved_by, e.approved)
-        e.approved_by, e.approved = who, stamp
-        try:
-            blocking = self.blocking(self.findings_for(e))
-        finally:
-            e.approved_by, e.approved = unstamped
-        if blocking and not allow_flagged:
-            worst = blocking[0]
-            raise StoreError(
-                f"{e.id} has {len(blocking)} finding(s) that block approval, e.g. {worst.rule.id} "
-                f"{worst.rule.name}; fix or reject it ('memscan show {e.id}' has the details)"
-            )
-        self._log_path()  # fail before anything moves if the decision cannot be recorded
-        old, before = e.path, (e.approved_by, e.approved, e.state, e.rel)
-        e.approved_by, e.approved, e.state = who, stamp, "approved"
-        try:
-            if again:
-                self.save(e)
-            else:
-                self._place(ENTRIES, e)
-        except BaseException:
-            e.approved_by, e.approved, e.state, e.rel = before  # nothing was written: leave it as it was
-            e.path = old
-            raise
-        if not again:
-            self._unlink(old)
-            self.inbox = [x for x in self.inbox if x is not e]
-            self.approved.append(e)
-        self._log("approved", e, by=who, at=at)
-        replaced = [x for x in self.approved if x.id in e.supersedes and x is not e]
-        for x in replaced:
-            self._remove(x)
-            x.state = "retired"
-            self._log("superseded", x, f"by {e.id}")
-        return replaced
+        with self._changing() as now:
+            self._still_as_loaded(e, now)
+            again = e.state == "approved" and not self.is_approved(e)
+            if e.state != "proposed" and not again:
+                what = "already approved" if e.state == "approved" else "not waiting in the inbox"
+                raise StoreError(f"{_name(e)} is {what}")
+            if e.problems:
+                raise StoreError(f"{e.rel}: {e.problems[0].message}; fix it before approving")
+            twin = self.approved_twin(e) or now.approved_twin(e)
+            if twin is not None:
+                rid = "retire" if again else "reject"
+                raise StoreError(
+                    f"{_name(e)} says the same as {_name(twin)}, which is already approved; nothing was changed. "
+                    f"Run 'memscan {rid} {_name(e)}', or retire {_name(twin)} first if this one is to replace it"
+                )
+            approvers = [p.strip() for p in who.split(";") if p.strip()]
+            if self.settings.second_reviewer and (not e.author or all(same_person(p, e.author) for p in approvers)):
+                whom = f"by the approver ({e.author})" if e.author else "by nobody on record"
+                raise StoreError(f"{e.id} was proposed {whom}; this store requires a second reviewer to approve it")
+            # Scan the entry as it will be written, approver included: that name can come from somewhere else.
+            unstamped = (e.approved_by, e.approved)
+            e.approved_by, e.approved = who, stamp
+            try:
+                blocking = self.blocking(self.findings_for(e))
+            finally:
+                e.approved_by, e.approved = unstamped
+            if blocking and not allow_flagged:
+                worst = blocking[0]
+                raise StoreError(
+                    f"{e.id} has {len(blocking)} finding(s) that block approval, e.g. {worst.rule.id} "
+                    f"{worst.rule.name}; fix or reject it ('memscan show {e.id}' has the details)"
+                )
+            self._log_path()  # fail before anything moves if the decision cannot be recorded
+            before = (e.approved_by, e.approved, e.state, e.rel, e.path, e.disk)
+            old = e.path
+            e.approved_by, e.approved, e.state = who, stamp, "approved"
+            try:
+                if again:
+                    self.save(e)
+                else:
+                    self._place(ENTRIES, e)
+                    try:
+                        self._unlink(old)
+                    except BaseException:
+                        # The proposal could not be taken out of the inbox. Take the approved copy back out,
+                        # so the entry is in one place, as it was.
+                        if e.path is not None and e.path != old:
+                            with contextlib.suppress(OSError):
+                                e.path.unlink()
+                        raise
+            except BaseException:
+                # Nothing is left changed on disk: put the entry back as it was in memory too.
+                e.approved_by, e.approved, e.state, e.rel, e.path, e.disk = before
+                raise
+            if not again:
+                self.inbox = [x for x in self.inbox if x is not e]
+                self.approved.append(e)
+            self._log("approved", e, by=who, at=at)
+            replaced = [x for x in self.approved if x.id in e.supersedes and x is not e]
+            for x in replaced:
+                self._remove(x)
+                x.state = "retired"
+                self._log("superseded", x, f"by {e.id}")
+            return replaced
 
     def in_effect_twin(self, fp: str) -> Entry | None:
         """An approved or shared entry with this fingerprint, if there is one."""
+        if not _names_a_text(fp):
+            return None
         return next((x for x in (*self.approved, *self.shared) if x.fingerprint == fp), None)
 
+    def approved_twin(self, e: Entry) -> Entry | None:
+        """Another entry that is in effect and says the same as `e`: approved here with its record in the
+        log, or pinned from a shared source that still matches its lock."""
+        fp = e.fingerprint
+        if not _names_a_text(fp):
+            return None
+        for x in (*self.approved, *self.shared):
+            if x is e or x.problems or x.fingerprint != fp or (e.path is not None and x.path == e.path):
+                continue
+            if self.source_of(x) in self.shared_ok if x.state == "shared" else self.is_approved(x):
+                return x
+        return None
+
     def reject(self, e: Entry, reason: str = "", by: str | None = None, at: str | None = None) -> None:
-        if e.state != "proposed":
-            raise StoreError(f"{e.id} is not waiting in the inbox (use 'memscan retire' for approved memory)")
-        self._log_path()
-        twin = self.in_effect_twin(e.fingerprint)
-        self._remove(e)
-        e.state = "rejected"
-        if twin is not None:
-            # The same text is approved. Approval is recorded per text, so logging a rejection here would
-            # take that approval away: this was a stray copy, and removing it is all there is to do.
-            return
-        self._log("rejected", e, reason, by=_one_line(by, 300) if by else None, at=at)
+        with self._changing() as now:
+            self._still_as_loaded(e, now)
+            if e.state != "proposed":
+                raise StoreError(f"{_name(e)} is not waiting in the inbox (use 'memscan retire' for approved memory)")
+            self._log_path()
+            twin = self.in_effect_twin(e.fingerprint) or now.in_effect_twin(e.fingerprint)
+            self._remove(e)
+            e.state = "rejected"
+            if twin is not None:
+                # The same text is approved. Approval is recorded per text, so logging a rejection here would
+                # take that approval away: this was a stray copy, and removing it is all there is to do.
+                return
+            self._log("rejected", e, reason, by=_one_line(by, 300) if by else None, at=at)
 
     def dismiss(self, text: str, reason: str = "", by: str | None = None, at: str | None = None) -> None:
         """Record a rejection of text that never reached this store (it was proposed and rejected on a Team
         server), so that capturing it again here does not propose it again."""
-        self._log_path()
         body = normalize_body(text)
-        if self.in_effect_twin(fingerprint(body)) is not None:
-            raise StoreError("this text is approved here; retire it instead")
-        ghost = Entry(id=entry_mod.new_id(body), body=body)
-        self._log("rejected", ghost, reason, by=_one_line(by, 300) if by else None, at=at)
+        if not has_words(body):
+            return  # text that says nothing can never be proposed, so there is nothing to remember
+        with self._changing() as now:
+            self._log_path()
+            fp = fingerprint(body)
+            if self.in_effect_twin(fp) is not None or now.in_effect_twin(fp) is not None:
+                raise StoreError("this text is approved here; retire it instead")
+            ghost = Entry(id=entry_mod.new_id(body), body=body)
+            self._log("rejected", ghost, reason, by=_one_line(by, 300) if by else None, at=at)
 
     def discard(self, e: Entry) -> None:
         """Take a proposal out of the inbox without recording a decision: it should not have been put there."""
-        if e.state != "proposed":
-            raise StoreError(f"{e.id} is not waiting in the inbox")
-        self._remove(e)
+        with self._changing() as now:
+            self._still_as_loaded(e, now)
+            if e.state != "proposed":
+                raise StoreError(f"{_name(e)} is not waiting in the inbox")
+            self._remove(e)
 
     def retire(self, e: Entry, reason: str = "") -> None:
-        if e.state != "approved":
-            what = "pinned from a shared source; change it there" if e.state == "shared" else "not approved memory"
-            raise StoreError(f"{e.id} is {what}")
-        self._log_path()
-        self._remove(e)
-        e.state = "retired"
-        self._log("retired", e, reason)
+        with self._changing() as now:
+            self._still_as_loaded(e, now)
+            if e.state != "approved":
+                what = "pinned from a shared source; change it there" if e.state == "shared" else "not approved memory"
+                raise StoreError(f"{_name(e)} is {what}")
+            self._log_path()
+            twin = self.approved_twin(e) or now.approved_twin(e)
+            self._remove(e)
+            e.state = "retired"
+            if twin is not None:
+                # Another entry with this text is approved, and approval is recorded per text: a retirement
+                # in the log would take that entry's approval away. This was a second copy; it is gone.
+                return
+            self._log("retired", e, reason)
 
     def renew(self, e: Entry, expires: str) -> None:
-        if e.state != "approved" or not self.is_approved(e):
-            raise StoreError(f"{e.id} is not approved memory")
-        self._log_path()
-        e.expires = expires
-        self.save(e)
-        self._log("renewed", e, f"until {expires}" if expires else "no expiry")
+        with self._changing() as now:
+            self._still_as_loaded(e, now)
+            if e.state != "approved" or not self.is_approved(e):
+                raise StoreError(f"{_name(e)} is not approved memory")
+            self._log_path()
+            previous = e.expires
+            e.expires = expires
+            try:
+                self.save(e)
+            except BaseException:
+                e.expires = previous
+                raise
+            self._log("renewed", e, f"until {expires}" if expires else "no expiry")
 
     def _inside(self, path: Path) -> bool:
         """True if path is a file of this store, reached without passing through any symlink."""
@@ -780,15 +1121,19 @@ class Store:
     def save(self, e: Entry) -> None:
         """Rewrite an entry in place after an edit."""
         if e.path is None or e.state == "shared":
-            raise StoreError(f"{e.id} cannot be edited here")
+            raise StoreError(f"{_name(e)} cannot be edited here")
         problems = entry_mod.validate(e)
         if problems:
             raise StoreError(problems[0].message)
-        if not self._inside(e.path):
-            raise StoreError(f"{e.rel} is reached through a symlink; refusing to write through it")
-        atomic_write(e.path, entry_mod.dump(e))
-        e.problems = []
-        self._by_fp = None  # the text may have changed
+        with self._changing() as now:
+            self._still_as_loaded(e, now)
+            if not self._inside(e.path):
+                raise StoreError(f"{e.rel} is reached through a symlink; refusing to write through it")
+            text = entry_mod.dump(e)
+            atomic_write(e.path, text)
+            e.disk = _digest(text.encode("utf-8"))
+            e.problems = []
+            self._by_fp = None  # the text may have changed
 
     def _unlink(self, path: Path | None) -> None:
         if path is None or not os.path.lexists(path):

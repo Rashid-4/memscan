@@ -7,7 +7,8 @@ Everything on the page that looks like memscan output *is* memscan output: the e
 and the playground's initial results are produced by running the scanner in this repository on the
 demo files from examples/make_demo.py at build time, and the memory examples by running the memory
 commands on a demo repository. The console demo is the packaged console itself, running on a snapshot
-of that repository. The rules reference is generated from memscan.catalog, so it cannot drift.
+of that repository. The rules reference is generated from memscan.catalog and the command reference from
+the program's own argument parser, so neither can drift.
 """
 
 from __future__ import annotations
@@ -848,6 +849,147 @@ def rule_nav_html() -> str:
     )
 
 
+# ---------------------------------------------------------------- command reference
+
+# How the commands are grouped on the page. A command that is not listed here still appears, under "More".
+COMMAND_GROUPS = (
+    ("Set up", ("init",)),
+    (
+        "Memory",
+        (
+            "add",
+            "capture",
+            "list",
+            "show",
+            "review",
+            "approve",
+            "reject",
+            "retire",
+            "renew",
+            "sync",
+            "context",
+            "audit",
+            "test",
+            "diff",
+            "serve",
+            "console",
+            "export",
+            "pull",
+            "status",
+        ),
+    ),
+    ("Team", ("team",)),
+    ("Scanner", ("scan", "baseline", "rules", "mcp", "fix", "files")),
+)
+
+
+def _subcommands(parser: argparse.ArgumentParser) -> dict[str, tuple[str, argparse.ArgumentParser]]:
+    """name -> (one-line help, parser) for a parser's subcommands, in the order --help lists them."""
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            helps = {a.dest: a.help or "" for a in getattr(action, "_choices_actions", [])}
+            return {name: (helps.get(name, ""), sub) for name, sub in action.choices.items()}
+    return {}
+
+
+def _sentence(text: str) -> str:
+    text = " ".join(text.split())
+    if not text:
+        return ""
+    return text[0].upper() + text[1:] + ("" if text.endswith((".", "?", "!")) else ".")
+
+
+def _option_rows(parser: argparse.ArgumentParser) -> list[tuple[str, str]]:
+    """(option as typed, what it does) for a command. A fixed set of values is listed in the text, not the name."""
+    formatter = parser._get_formatter()
+    rows = []
+    for action in parser._actions:
+        if isinstance(action, (argparse._HelpAction, argparse._SubParsersAction)) or action.help == argparse.SUPPRESS:
+            continue
+        value = action.metavar or action.dest.upper().replace("_", "-")
+        value = " ".join(value) if isinstance(value, tuple) else value
+        if action.option_strings:
+            name = ", ".join(action.option_strings) + ("" if action.nargs == 0 else f" {value}")
+        else:
+            name = value
+        text = _sentence(formatter._expand_help(action) if action.help else "")
+        if action.choices is not None:
+            text = f"{text} One of: {', '.join(str(c) for c in action.choices)}.".strip()
+        rows.append((name, text))
+    return rows
+
+
+def _command_html(name: str, summary: str, parser: argparse.ArgumentParser) -> str:
+    anchor = "cmd-" + name.replace(" ", "-")
+    usage = " ".join(parser.format_usage().split())
+    usage = usage.removeprefix("usage: ")
+    out = [
+        f'<article class="rule cmd" id="{anchor}">'
+        '<div class="rule-head">'
+        f'<h3><a href="#{anchor}"><b>memscan {esc(name)}</b></a></h3>'
+        "</div>"
+        f'<p class="rule-summary">{esc(_sentence(summary))}</p>'
+    ]
+    described = " ".join((parser.description or "").split())
+    if described and described.rstrip(".").lower() != " ".join(summary.split()).rstrip(".").lower():
+        out.append(f'<p class="help">{esc(_sentence(described))}</p>')
+    out.append(f'<p class="usage"><code>{esc(usage)}</code></p>')
+    rows = _option_rows(parser)
+    if rows:
+        out.append('<table class="cmd-options"><tbody>')
+        out += [f"<tr><td><code>{esc(option)}</code></td><td>{esc(text)}</td></tr>" for option, text in rows]
+        out.append("</tbody></table>")
+    out.append("</article>")
+    return "".join(out)
+
+
+def command_groups() -> list[tuple[str, list[tuple[str, str, argparse.ArgumentParser]]]]:
+    """(group title, [(command, one-line help, parser)]) for every command, subcommands included."""
+    commands = _subcommands(cli.build_parser())
+    placed: set[str] = set()
+    groups: list[tuple[str, list[tuple[str, str, argparse.ArgumentParser]]]] = []
+    more = [name for name in commands if not any(name in names for _, names in COMMAND_GROUPS)]
+    for title, names in (*COMMAND_GROUPS, ("More", tuple(more))):
+        members: list[tuple[str, str, argparse.ArgumentParser]] = []
+        for name in names:
+            if name not in commands:
+                raise BuildError(f"the command reference lists '{name}', which memscan no longer has")
+            summary, parser = commands[name]
+            nested = _subcommands(parser)
+            if nested:
+                members += [(f"{name} {child}", text, sub) for child, (text, sub) in nested.items()]
+            else:
+                members.append((name, summary, parser))
+            placed.add(name)
+        if members:
+            groups.append((title, members))
+    if placed != set(commands):
+        raise BuildError("the command reference lost a command; update command_groups()")
+    return groups
+
+
+def commands_html() -> str:
+    out = []
+    for title, members in command_groups():
+        anchor = "cmds-" + title.lower().replace(" ", "-")
+        count = f"{len(members)} command{'s' if len(members) != 1 else ''}"
+        out.append(
+            f'<section class="rule-group" id="{anchor}" aria-labelledby="{anchor}-name">'
+            f'<h2 id="{anchor}-name">{esc(title)} <span>{count}</span></h2>'
+        )
+        out += [_command_html(name, summary, parser) for name, summary, parser in members]
+        out.append("</section>")
+    return "\n".join(out)
+
+
+def command_nav_html() -> str:
+    out = []
+    for title, members in command_groups():
+        out.append(f"      <p>{esc(title)}</p>")
+        out += [f'      <a href="#cmd-{name.replace(" ", "-")}">{esc(name)}</a>' for name, _, _ in members]
+    return "\n".join(out)
+
+
 # ---------------------------------------------------------------- assets
 
 
@@ -972,6 +1114,8 @@ def build(dist: Path, tgz: Path | None = None, with_runtime: bool = True) -> dic
         "presets_json": json_script(presets(files)),
         "rules": rules_html(),
         "rule_nav": rule_nav_html(),
+        "commands": commands_html(),
+        "command_nav": command_nav_html(),
         **reveal_parts(files, demo),
         **mcp_demo(),
         **memory_demo(dist),
@@ -982,8 +1126,8 @@ def build(dist: Path, tgz: Path | None = None, with_runtime: bool = True) -> dic
         "index.html": (
             "index.html",
             "memscan: reviewed memory for coding agents",
-            "Collect what Claude Code, Cursor, Codex and Copilot learn into an inbox in your repository, approve it "
-            "like code, write it to every agent's own files, and scan all of it for poisoning.",
+            "Put what your coding agents learn into an inbox in your repository, approve it like code, write it into "
+            "the files Claude Code, Cursor, Codex and Copilot read, and scan all of it for poisoning.",
             "/",
             "home",
         ),
@@ -1000,6 +1144,13 @@ def build(dist: Path, tgz: Path | None = None, with_runtime: bool = True) -> dic
             f"All {len(RULES)} memscan rules: what each finds and how to fix it.",
             "/rules/",
             "rules",
+        ),
+        "commands/index.html": (
+            "commands.html",
+            "Commands · memscan",
+            "Every memscan command and option, generated from the program itself.",
+            "/commands/",
+            "docs",
         ),
         "privacy/index.html": (
             "privacy.html",
@@ -1029,7 +1180,9 @@ def build(dist: Path, tgz: Path | None = None, with_runtime: bool = True) -> dic
         target.write_text(page.replace(marker, body), encoding="utf-8")
 
     (dist / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {base_url}/sitemap.xml\n", encoding="utf-8")
-    urls = "".join(f"  <url><loc>{esc(base_url + p)}</loc></url>\n" for p in ("/", "/docs/", "/rules/", "/privacy/"))
+    urls = "".join(
+        f"  <url><loc>{esc(base_url + p)}</loc></url>\n" for p in ("/", "/docs/", "/commands/", "/rules/", "/privacy/")
+    )
     (dist / "sitemap.xml").write_text(
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n{urls}</urlset>\n',

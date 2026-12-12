@@ -2,14 +2,19 @@
 
 import base64
 import contextlib
+import csv
 import hashlib
 import hmac
 import http.server
 import io
 import json
 import os
+import re
 import shutil
+import signal
+import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1058,6 +1063,386 @@ class CommandTests(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             team_main.main([])
         self.assertIn("memscan_team", sys.modules)
+
+
+# --- Defects found by the end-to-end audit ----------------------------------------------------------------
+
+
+class ReportedDefectTests(unittest.TestCase):
+    @quiet
+    def test_lists_come_a_page_at_a_time_with_their_total(self):
+        with LiveTeam() as live:
+            mei = live.sign_in("mei@acme.dev")
+            items = [{"text": f"Proposal number {i}."} for i in range(5)]
+            live.call("POST", "/api/v1/repos/acme/web/proposals", {"proposals": items}, session=mei)
+            first = live.call("GET", "/api/proposals?status=open&limit=2", session=mei)[1]
+            self.assertEqual((len(first["proposals"]), first["total"], first["more"]), (2, 5, True))
+            cursor = first["proposals"][-1]["id"]
+            rest = live.call("GET", f"/api/proposals?status=open&limit=200&before={cursor}", session=mei)[1]
+            self.assertEqual((len(rest["proposals"]), rest["total"], rest["more"]), (3, 5, False))
+            ids = [p["id"] for p in first["proposals"] + rest["proposals"]]
+            self.assertEqual(ids, sorted(ids, reverse=True))
+            capped = live.call("GET", "/api/proposals?status=all&limit=99999", session=mei)[1]
+            self.assertEqual((len(capped["proposals"]), capped["more"]), (5, False))
+            self.assertEqual(live.call("GET", "/api/proposals?status=overridden", session=mei)[0], 200)
+
+            live.call(
+                "POST",
+                "/api/v1/repos/acme/web/snapshot",
+                snapshot(memories=[memory(f"Service {i} is on port {i}.", id=f"mem_{i}") for i in range(5)]),
+                token=live.token,
+            )
+            first = live.call("GET", "/api/memories?q=service&limit=2", session=mei)[1]
+            more = live.call("GET", "/api/memories?q=service&limit=2&offset=2", session=mei)[1]
+            last = live.call("GET", "/api/memories?q=service&limit=2&offset=4", session=mei)[1]
+            self.assertEqual([len(x["memories"]) for x in (first, more, last)], [2, 2, 1])
+            self.assertEqual({x["total"] for x in (first, more, last)}, {5})
+            bodies = [m["body"] for x in (first, more, last) for m in x["memories"]]
+            self.assertEqual(len(set(bodies)), 5)
+
+    @quiet
+    def test_health_answers_at_an_address_and_says_when_the_database_cannot_be_written(self):
+        with LiveTeam() as live:
+            for host in ("10.1.2.3:8770", "10.1.2.3", "[fd00::1]:8770", f"192.168.7.9:{live.port}"):
+                status, body, _ = live.call("GET", "/api/health", headers={"Host": host})
+                self.assertEqual((status, body), (200, {"ok": True, "status": "ok"}), host)
+            # Only health, only when read, and only at an address: a name still has to be this server's.
+            self.assertEqual(live.call("GET", "/api/config", headers={"Host": "10.1.2.3:8770"})[0], 421)
+            self.assertEqual(live.call("GET", "/", headers={"Host": "10.1.2.3:8770"})[0], 421)
+            self.assertEqual(live.call("POST", "/api/health", {}, headers={"Host": "10.1.2.3:8770"})[0], 421)
+            for host in ("evil.example", "10.1.2.3.evil.example", "10.1.2.3:x", "[fd00::1", "1.2.3.4:80:80", "x" * 80):
+                self.assertEqual(live.call("GET", "/api/health", headers={"Host": host})[0], 421, host)
+
+            live.team._probe = (float("-inf"), False)
+            with mock.patch.object(live.team.db, "writable", return_value=False):
+                status, body, _ = live.call("GET", "/api/health")
+            self.assertEqual((status, body["ok"], body["error"]), (503, False, "the database cannot be written to"))
+
+    @quiet
+    def test_what_http_server_refuses_is_answered_in_json_and_logged(self):
+        with LiveTeam() as live:
+            session = live.sign_in()
+            log = io.StringIO()
+            with contextlib.redirect_stderr(log):
+                for method in ("PUT", "PATCH", "OPTIONS", "FOO"):
+                    status, body, headers = live.call(method, "/api/me", {"x": 1}, session=session)
+                    self.assertEqual((status, body), (501, {"ok": False, "error": "that method is not supported here"}))
+                    self.assertTrue(headers["content-type"].startswith("application/json"), method)
+                    self.assertIn("default-src 'none'", headers["content-security-policy"])
+                    self.assertEqual(headers.get("connection"), "close")
+            self.assertEqual(len(re.findall(r" /api/me 501\n", log.getvalue())), 4, "each is in the log")
+            with socket.create_connection(("127.0.0.1", live.port), timeout=5) as sock:
+                sock.sendall(b"NOT A REQUEST LINE AT ALL\r\n\r\n")
+                answer = sock.recv(4096).decode()
+            # A line that never said which HTTP it speaks gets the answer alone, and nothing of itself back.
+            self.assertEqual(answer.strip(), '{"ok": false, "error": "the request was not understood"}')
+
+    @quiet
+    def test_a_token_that_no_longer_works_is_told_why(self):
+        with LiveTeam() as live:
+            ada = live.sign_in()
+            old = live.token
+            live.call("POST", "/api/repos/acme/web/token", {}, session=ada)
+            status, body, _ = live.call("GET", "/api/v1/whoami", token=old)
+            self.assertEqual(status, 401)
+            self.assertIn("this repository token is not valid here", body["error"])
+            self.assertIn("CI secret", body["error"])
+            live.team.update_user(live.mei["id"], disabled=True)
+            status, body, _ = live.call("GET", "/api/v1/whoami", token=live.keys["mei@acme.dev"])
+            self.assertEqual(status, 401)
+            self.assertIn("this sign-in key is not valid here", body["error"])
+            never = live.call("GET", "/api/v1/whoami", token="mst_u_" + "n" * 30)[1]["error"]
+            self.assertEqual(never, body["error"], "the answer does not say whether a key ever existed")
+            self.assertIn("not a memscan Team token", live.call("GET", "/api/v1/whoami", token="nonsense")[1]["error"])
+            self.assertEqual(live.call("GET", "/api/v1/whoami")[1]["error"], "sign in first")
+
+    @quiet
+    def test_a_failed_sign_in_records_where_it_came_from_and_never_the_key(self):
+        with LiveTeam(trust_proxy=True) as live:
+            wrong = "mst_u_" + "w" * 40
+            headers = {"X-Forwarded-For": "198.51.100.1, 203.0.113.9"}
+            self.assertEqual(live.call("POST", "/api/session", {"key": wrong}, headers=headers)[0], 401)
+            row = live.team.events(limit=1)[0]
+            self.assertEqual(
+                (row["action"], row["subject"], row["detail"]), ("signin.failed", "", "sign-in key, from 203.0.113.9")
+            )
+            live.team.update_user(live.mei["id"], disabled=True)
+            key = live.keys["mei@acme.dev"]
+            forged = {"X-Forwarded-For": "\x1b]0;x\x07<script>, not an address"}
+            self.assertEqual(live.call("POST", "/api/session", {"key": key}, headers=forged)[0], 401)
+            row = live.team.events(limit=1)[0]
+            self.assertEqual((row["subject"], row["detail"]), ("mei@acme.dev", "sign-in key, from 127.0.0.1"))
+            everything = live.team.events_csv()
+            self.assertNotIn(key, everything)
+            self.assertNotIn(wrong, everything)
+            self.assertNotIn("script", everything)
+
+    def test_single_sign_on_that_cannot_reach_its_provider_says_so_in_the_server_log(self):
+        with LiveTeam() as live:
+            live.app.oidc = Oidc(OidcConfig("http://127.0.0.1:1", "client", "secret"), live.url + "/auth/oidc/callback")
+            log = io.StringIO()
+            with contextlib.redirect_stderr(log):
+                status, page, _ = live.call("GET", "/auth/oidc/start")
+            self.assertEqual(status, 403)
+            self.assertIn(b"could not reach the identity provider", page)
+            self.assertIn(
+                "memscan-team: single sign-on is not working: could not reach the identity provider", log.getvalue()
+            )
+            self.assertIn("Check [oidc] issuer", log.getvalue())
+            row = live.team.events(limit=1)[0]
+            self.assertEqual(row["action"], "signin.failed")
+            self.assertTrue(row["detail"].endswith(", from 127.0.0.1"), row["detail"])
+
+
+class AdministrationTests(unittest.TestCase):
+    """Everything an operator does to people and repositories from the server's own command line."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="memscan-team-admin-")).resolve()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.config = self.dir / "team.toml"
+        self.config.write_text('base_url = "https://memory.acme.dev"\ndata = "data"\n')
+
+    def run_main(self, *args, config=True):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = team_main.main([*(["--config", str(self.config)] if config else []), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def ok(self, *args):
+        code, out, err = self.run_main(*args)
+        self.assertEqual(code, 0, (args, out, err))
+        return out
+
+    def audit(self):
+        with contextlib.closing(io.StringIO(self.ok("audit"))) as text:
+            return [(row["actor"], row["action"], row["subject"] or row["repository"]) for row in csv.DictReader(text)]
+
+    def test_people_keys_and_repositories_are_managed_from_the_command_line(self):
+        self.ok("user", "add", "ada@acme.dev", "--name", "Ada Lovelace", "--role", "admin")
+        first = self.ok("user", "add", "grace@acme.dev", "--role", "member").strip().splitlines()[-1]
+        listed = self.ok("user", "list")
+        self.assertRegex(listed, r"ada@acme\.dev +admin +active +1 key\(s\) +Ada Lovelace")
+        self.assertRegex(listed, r"grace@acme\.dev +member +active")
+
+        self.assertIn("grace@acme.dev is now reviewer", self.ok("user", "role", "grace@acme.dev", "reviewer"))
+        self.assertIn("is disabled", self.ok("user", "disable", "grace@acme.dev"))
+        self.assertRegex(self.ok("user", "list"), r"grace@acme\.dev +reviewer +disabled")
+        self.assertIn("can sign in again", self.ok("user", "enable", "grace@acme.dev"))
+        code, _, err = self.run_main("user", "disable", "ada@acme.dev")
+        self.assertEqual(code, 2)
+        self.assertIn("only administrator", err)
+        self.assertEqual(self.run_main("user", "role", "nobody@acme.dev", "admin")[0], 2)
+
+        second = self.ok("user", "key", "grace@acme.dev", "--label", "laptop").strip()
+        keys = self.ok("user", "keys", "grace@acme.dev")
+        self.assertEqual(len(keys.strip().splitlines()), 2)
+        self.assertNotIn(first, keys)
+        number = next(line.split()[0] for line in keys.splitlines() if line.rstrip().endswith("laptop"))
+        self.assertIn(f"Revoked key {number} of grace@acme.dev", self.ok("user", "revoke", "grace@acme.dev", number))
+        code, _, err = self.run_main("user", "revoke", "ada@acme.dev", number)
+        self.assertEqual(code, 2, "a key is revoked for the person it is said to belong to")
+        self.assertIn("has no key number", err)
+
+        token = self.ok("repo", "add", "acme/web").strip().splitlines()[-1]
+        self.assertRegex(self.ok("repo", "list"), r"acme/web +scan unknown +0 in effect +0 to review +never pushed")
+        newer = self.ok("repo", "token", "acme/web").strip().splitlines()[-1]
+        self.assertTrue(newer.startswith("mst_r_") and newer != token)
+        code, _, err = self.run_main("repo", "remove", "acme/web")
+        self.assertEqual(code, 2)
+        self.assertIn("--yes", err)
+        self.assertEqual(self.run_main("repo", "remove", "acme/none", "--yes")[0], 2)
+        self.assertIn("Disconnected acme/web", self.ok("repo", "remove", "acme/web", "--yes"))
+        self.assertEqual(self.ok("repo", "list"), "")
+
+        team = team_main.open_team(team_main.load_settings(str(self.config)))
+        self.addCleanup(team.db.close)
+        self.assertEqual(team.authenticate(first).user["role"], "reviewer")
+        self.assertIsNone(team.authenticate(second), "the revoked key")
+        self.assertIsNone(team.authenticate(token))
+        self.assertIsNone(team.authenticate(newer), "the repository is gone, and its token with it")
+        rows = self.audit()
+        for expected in (
+            ("cli", "user.listed", ""),
+            ("cli", "user.changed", "grace@acme.dev"),
+            ("cli", "key.listed", "grace@acme.dev"),
+            ("cli", "key.revoked", "grace@acme.dev"),
+            ("cli", "repo.listed", ""),
+            ("cli", "repo.token_rotated", "acme/web"),
+            ("cli", "repo.removed", "acme/web"),
+        ):
+            self.assertIn(expected, rows)
+        self.assertEqual(sum(1 for row in rows if row[1] == "user.changed"), 3, "the role, disabling and enabling")
+
+    def test_the_settings_file_says_where_the_database_is_wherever_the_command_is_run(self):
+        elsewhere = self.dir / "elsewhere"
+        elsewhere.mkdir()
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(elsewhere)
+        self.ok("user", "add", "ada@acme.dev", "--role", "admin")
+        self.assertTrue((self.dir / "data" / "team.sqlite3").is_file(), "beside the settings file")
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        os.chdir(self.dir)
+        self.assertIn("ada@acme.dev", self.ok("user", "list"), "the same file means the same database")
+
+        os.chdir(elsewhere)
+        code, out, err = self.run_main("user", "add", "zoe@acme.dev", config=False)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("--config", err)
+        self.assertEqual(list(elsewhere.iterdir()), [], "no second, empty database appears where the command was run")
+
+    def test_start_up_failures_are_one_line_and_exit_status_two(self):
+        def failure(text, *command):
+            self.config.write_text(text)
+            code, out, err = self.run_main(*command)
+            self.assertEqual((code, out), (2, ""), text)
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(len(err.strip().splitlines()), 1, err)
+            return err
+
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen(1)
+            port = taken.getsockname()[1]
+            err = failure(f'data = "data"\nport = {port}\n', "serve")
+            self.assertIn(f"cannot listen on 127.0.0.1 port {port}", err)
+        # An address that is not this machine's (192.0.2.1 is reserved for documentation): nothing is looked up.
+        self.assertIn("cannot listen on 192.0.2.1 port", failure('data = "data"\nhost = "192.0.2.1"\n', "serve"))
+        blocker = self.dir / "a-file"
+        blocker.write_text("not a directory")
+        err = failure(f'data = "{(blocker / "data").as_posix()}"\n', "user", "add", "ada@acme.dev")
+        self.assertIn("cannot use the data directory", err)
+        self.assertIn("Set 'data'", err)
+        (self.dir / "junk").mkdir()
+        (self.dir / "junk" / "team.sqlite3").write_text("this is not a database, however it is named\n" * 40)
+        self.assertIn("cannot open the database", failure('data = "junk"\n', "audit"))
+
+        self.config.write_text('data = "data"\n')
+        self.ok("user", "add", "ada@acme.dev", "--role", "admin")
+        team = team_main.open_team(team_main.load_settings(str(self.config)))
+        # A database from the release before this one is brought up to date, and the command says so.
+        team.db.run("UPDATE meta SET value = '1' WHERE key = 'schema'")
+        team.db.close()
+        code, out, err = self.run_main("user", "list")
+        self.assertEqual(code, 0)
+        self.assertIn("ada@acme.dev", out)
+        self.assertIn("brought the database up to date (schema 1 to 2)", err)
+        self.assertNotIn("brought the database", self.run_main("user", "list")[2], "once")
+        team = team_main.open_team(team_main.load_settings(str(self.config)))
+        team.db.run("UPDATE meta SET value = '99' WHERE key = 'schema'")
+        team.db.close()
+        for command in (("serve",), ("user", "list"), ("audit",)):
+            self.assertIn("written by a newer memscan Team", failure('data = "data"\n', *command))
+
+    def test_single_sign_on_settings_are_checked_before_anyone_tries_to_sign_in(self):
+        good = 'client_id = "c"\nclient_secret = "s"\n'
+        for bad, why in (
+            ("[oidc]\n", "is empty"),
+            (f'[oidc]\nissuer = "accounts.google.com"\n{good}', "must be an https URL"),
+            (f'[oidc]\nissuer = "http://idp.internal.example"\n{good}', "must be an https URL"),
+            (f'[oidc]\nissuer = "https://id.acme.dev/?x=1"\n{good}', "must be an https URL"),
+            (f'[oidc]\nissuer = "https://id.acme.dev"\n{good}allowed_domains = ["@acme.dev"]\n', "without '@'"),
+            ('[oidc]\nissuer = "https://id.acme.dev"\nclient_id = "c"\nclient_secret = 5\n', "client_secret is text"),
+        ):
+            self.config.write_text(bad)
+            with self.assertRaises(team_main.ConfigError, msg=bad) as refused:
+                team_main.load_settings(str(self.config), {})
+            self.assertIn(why, str(refused.exception))
+        self.config.write_text(
+            f'[oidc]\nissuer = "https://id.acme.dev/realms/x"\n{good}allowed_domains = ["acme.dev"]\n'
+        )
+        self.assertEqual(team_main.load_settings(str(self.config), {}).oidc.issuer, "https://id.acme.dev/realms/x")
+
+    def test_every_argument_has_help(self):
+        def walk(parser):
+            for action in parser._actions:
+                if action.choices and isinstance(action.choices, dict):
+                    for child in action.choices.values():
+                        yield from walk(child)
+                elif action.dest != "help":
+                    yield parser.prog, action
+
+        missing = [f"{prog} {action.dest}" for prog, action in walk(team_main._parser()) if not action.help]
+        self.assertEqual(missing, [])
+
+
+@unittest.skipUnless(os.name == "posix", "signals are sent to a server process")
+class StoppingTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="memscan-team-stop-")).resolve()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        (self.dir / "team.toml").write_text('data = "data"\nport = 0\n')
+        self.log = self.dir / "server.log"
+        root = Path(helpers.SRC).parent
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(helpers.SRC), str(root / "team")])}
+        with self.log.open("w") as log:
+            self.server = subprocess.Popen(
+                [sys.executable, "-m", "memscan_team", "--config", str(self.dir / "team.toml"), "serve"],
+                stdout=subprocess.DEVNULL,
+                stderr=log,
+                env=env,
+                cwd=self.dir,
+            )
+        self.addCleanup(self.stop)
+        self.port = int(self.wait_for(r"listening on http://127\.0\.0\.1:(\d+)").group(1))
+
+    def stop(self):
+        if self.server.poll() is None:
+            self.server.kill()
+        self.server.wait(timeout=10)
+
+    def wait_for(self, pattern, seconds=20.0):
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            found = re.search(pattern, self.log.read_text())
+            if found:
+                return found
+            time.sleep(0.05)
+        raise AssertionError(f"the server never logged {pattern!r}:\n{self.log.read_text()}")
+
+    def health(self):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(
+                f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n".encode()
+            )
+            return sock.recv(4096).decode().splitlines()[0]
+
+    def test_sigterm_finishes_what_is_under_way_and_sighup_does_not_stop_the_server(self):
+        self.assertIn("200", self.health())
+        self.server.send_signal(signal.SIGHUP)
+        self.wait_for(r"SIGHUP received\. Settings are read at start-up only")
+        self.assertIsNone(self.server.poll(), "still running")
+        self.assertIn("200", self.health())
+
+        # A request whose body is still arriving when the server is told to stop.
+        body = json.dumps({"key": "mst_u_" + "x" * 40}).encode()
+        head = (
+            f"POST /api/session HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sock:
+            sock.sendall(head + body[:10])
+            time.sleep(0.3)
+            self.server.send_signal(signal.SIGTERM)
+            time.sleep(0.7)
+            self.assertIsNone(self.server.poll(), "it waits for the request under way")
+            sock.sendall(body[10:])
+            answer = sock.recv(4096).decode()
+        self.assertIn(" 401 ", answer.splitlines()[0], "the request was answered, not cut off")
+        self.assertEqual(self.server.wait(timeout=20), 0)
+        log = self.log.read_text()
+        self.assertIn("memscan Team stopped (SIGTERM): every request under way had finished.", log)
+        self.assertNotIn("Traceback", log)
+        left = sorted(f.name for f in (self.dir / "data").iterdir() if f.stat().st_size)
+        self.assertEqual(left, ["team.sqlite3"], "the write-ahead log was folded into the database file")
+        with self.assertRaises(OSError):
+            self.health()
+
+    def test_sigint_stops_it_the_same_way(self):
+        self.server.send_signal(signal.SIGINT)
+        self.assertEqual(self.server.wait(timeout=20), 0)
+        self.assertIn("memscan Team stopped (SIGINT): every request under way had finished.", self.log.read_text())
 
 
 if __name__ == "__main__":

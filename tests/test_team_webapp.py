@@ -67,6 +67,41 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(routes["#/inbox/12x"], [])
         self.assertEqual(routes["#/inbox/3"], [], "a proposal in the list needs no request of its own")
 
+    def test_the_inbox_shows_how_many_are_waiting_and_fetches_the_rest_on_request(self):
+        seen = self.result["inboxPaging"]
+        self.assertEqual((seen["first"], seen["second"], seen["third"]), (100, 200, 250))
+        self.assertTrue(seen["firstSays"] and seen["secondSays"], "the list says how much of it is shown")
+        self.assertTrue(seen["buttonGone"], "nothing more to fetch, so nothing offers to")
+        self.assertTrue(seen["otherRepositoryShown"], "a busy repository does not hide the others for good")
+        self.assertIn("250", seen["badge"], "the count is of what is waiting, not of what was fetched")
+        self.assertTrue(seen["title"].startswith("(250)"))
+        self.assertIn("249", seen["afterDeciding"])
+        self.assertEqual(
+            seen["asked"],
+            [
+                "/api/proposals?status=open&limit=100",
+                "/api/proposals?status=open&limit=100&before=151",
+                "/api/proposals?status=open&limit=100&before=51",
+            ],
+            "each page starts below the last proposal already held",
+        )
+
+    def test_memory_search_says_how_many_match_and_fetches_the_rest_on_request(self):
+        seen = self.result["memoryPaging"]
+        self.assertEqual((seen["first"], seen["second"]), (100, 130))
+        self.assertTrue(seen["firstSays"] and seen["button"])
+        self.assertTrue(seen["secondSays"] and seen["buttonGone"])
+        self.assertEqual(
+            seen["asked"], ["/api/memories?q=&repo=&limit=100", "/api/memories?q=&repo=&limit=100&offset=100"]
+        )
+
+    def test_a_decision_the_repository_did_not_follow_is_shown_as_that(self):
+        seen = self.result["repositoryDisagrees"]
+        self.assertTrue(seen["overriddenLabel"] and seen["overriddenNotice"] and seen["rowLabel"])
+        self.assertFalse(seen["overriddenReopen"], "the text is in effect: there is nothing left to reopen")
+        self.assertTrue(seen["skippedLabel"] and seen["skippedReason"] and seen["skippedFlag"])
+        self.assertTrue(seen["skippedReopen"])
+
     def test_a_member_cannot_decide_or_read_the_audit_log(self):
         seen = self.result["memberView"]
         self.assertFalse(seen["askedForEvents"])

@@ -34,6 +34,7 @@ turn a check off.
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -42,10 +43,12 @@ from typing import Any
 
 from .catalog import RULES
 from .discovery import read_regular_file
+from .memory import gitutil
 from .memory.entry import AGENT_IDS
 from .models import Finding, Severity
 
 CONFIG_NAME = ".memscan.toml"
+MAX_CONFIG_BYTES = 1024 * 1024
 _KEYS = {"fail-on", "min-severity", "include", "exclude", "disable", "baseline", "severity", "ignore", "memory", "team"}
 _TEAM_KEYS = {"url", "repo", "branch"}
 _TEAM_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z")
@@ -105,9 +108,20 @@ class TeamConfig:
     branch: str = "main"  # the branch whose memory the server is told about, and that decisions are applied to
 
 
+@dataclass(frozen=True)
+class GitRef:
+    """A commit that configuration is read from instead of the working tree (--config-ref). In CI the
+    working tree is the branch under test, which can weaken its own config; the base commit cannot."""
+
+    name: str  # as it was given, for messages
+    commit: str
+    top: Path  # the top of the repository, as git reports it
+
+
 @dataclass
 class Config:
     source: str | None = None
+    ref: GitRef | None = None  # set when the config was read from a commit
     fail_on: Severity | None = Severity.HIGH
     min_severity: Severity | None = Severity.LOW
     include: list[str] = field(default_factory=list)
@@ -123,12 +137,12 @@ class Config:
 def parse_level(value: Any, where: str) -> Severity | None:
     if not isinstance(value, str):
         raise ConfigError(f"{where}: expected a severity name, got {value!r}")
-    if value.lower() == "never":
+    if value.strip().lower() == "never":
         return None
     try:
         return Severity.parse(value)
-    except ValueError as e:
-        raise ConfigError(f"{where}: {e}") from None
+    except ValueError:
+        raise ConfigError(f"{where}: unknown level {value!r} (use critical, high, medium, low or never)") from None
 
 
 def parse_rule_ids(values: Any, where: str) -> frozenset[str]:
@@ -291,8 +305,8 @@ def load(explicit: str | None = None, cwd: Path | None = None) -> Config:
             raise ConfigError(f"config file not found: {explicit}")
         data = _read_toml(path)
         if path.name == "pyproject.toml":
-            section = data.get("tool", {}).get("memscan")
-            if not isinstance(section, dict):
+            section = tool_table(data, str(path))
+            if section is None:
                 raise ConfigError(f"{path}: no [tool.memscan] table")
             return from_dict(section, f"{path} [tool.memscan]")
         return from_dict(data, str(path))
@@ -302,17 +316,108 @@ def load(explicit: str | None = None, cwd: Path | None = None) -> Config:
         return from_dict(_read_toml(own, confine_to=cwd), CONFIG_NAME)
     pyproject = cwd / "pyproject.toml"
     if pyproject.is_file():
-        section = _read_toml(pyproject, confine_to=cwd).get("tool", {}).get("memscan")
-        if isinstance(section, dict):
+        section = tool_table(_read_toml(pyproject, confine_to=cwd), "pyproject.toml")
+        if section is not None:
             return from_dict(section, "pyproject.toml [tool.memscan]")
     return Config()
+
+
+def tool_table(data: dict[str, Any], where: str) -> dict[str, Any] | None:
+    """The [tool.memscan] table of a parsed pyproject.toml, or None when the file has none. One that is
+    there but is not a table is an error: a setting someone meant to make must not be dropped in silence."""
+    tool = data.get("tool")
+    if not isinstance(tool, dict) or "memscan" not in tool:
+        return None
+    section = tool["memscan"]
+    if not isinstance(section, dict):
+        raise ConfigError(f"{where}: [tool.memscan] must be a table")
+    return section
+
+
+def pyproject_table(directory: Path) -> dict[str, Any] | None:
+    """The [tool.memscan] table of the pyproject.toml in a directory, or None: there is no such file, it
+    cannot be parsed (then it holds no memscan config either), or it has no such table."""
+    path = directory / "pyproject.toml"
+    if not path.is_file():
+        return None
+    try:
+        data = _read_toml(path, confine_to=directory)
+    except ConfigError:
+        return None
+    return tool_table(data, "pyproject.toml")
+
+
+def at_ref(name: str, cwd: Path | None = None) -> GitRef:
+    """The commit --config-ref names, checked. The errors are for a person: one line each."""
+    cwd = cwd or Path.cwd()
+    try:
+        top = gitutil.top_level(cwd)
+    except gitutil.GitError:
+        raise ConfigError("--config-ref reads the config from a git commit, and this is not a git repository") from None
+    try:
+        return GitRef(name, gitutil.resolve(top, name), top)
+    except gitutil.GitError as e:
+        raise ConfigError(f"--config-ref: {e}") from None
+
+
+def read_at(ref: GitRef, path: Path, limit: int) -> bytes | None:
+    """A file as it is at the commit, or None if the commit does not have it. `path` is one in the working
+    tree (relative to the current directory unless absolute). Nothing is checked out: the blob is read
+    from git's objects. A symlink, or a file over the limit, is an error rather than "not there", so a
+    config cannot be made to vanish by replacing it with something unreadable."""
+    # The directory is resolved (the current directory may be reached through a link); the name is not:
+    # a path that is a symlink in the working tree must not be swapped for the file it points to.
+    full = Path(os.path.abspath(path))
+    try:
+        rel = (Path(os.path.realpath(full.parent)) / full.name).relative_to(Path(os.path.realpath(ref.top))).as_posix()
+    except ValueError:
+        raise ConfigError(f"{path} is outside the repository, so it cannot be read from {ref.name}") from None
+    try:
+        kind = gitutil.kind_at(ref.top, ref.commit, rel)
+        if kind is None:
+            return None
+        mode, size = kind
+        if not mode.startswith("100"):
+            raise ConfigError(f"{rel} at {ref.name} is a symlink, not a file; it was not read")
+        if size > limit:
+            raise ConfigError(f"{rel} at {ref.name} is larger than {limit // 1024} KB")
+        return gitutil.file_at(ref.top, ref.commit, rel, limit)
+    except gitutil.GitError as e:
+        raise ConfigError(f"--config-ref: {e}") from None
+
+
+def load_at(ref: GitRef, directory: Path | None = None) -> Config:
+    """As load(), with the files read from a commit: .memscan.toml in the directory, else [tool.memscan] in
+    its pyproject.toml, else the defaults."""
+    directory = directory or Path.cwd()
+    cfg: Config | None = None
+    raw = read_at(ref, directory / CONFIG_NAME, MAX_CONFIG_BYTES)
+    if raw is not None:
+        where = f"{CONFIG_NAME} at {ref.name}"
+        cfg = from_dict(_parse_toml(raw, where), where)
+    else:
+        raw = read_at(ref, directory / "pyproject.toml", MAX_CONFIG_BYTES)
+        section = tool_table(_parse_toml(raw, f"pyproject.toml at {ref.name}"), "pyproject.toml") if raw else None
+        if section is not None:
+            cfg = from_dict(section, f"pyproject.toml [tool.memscan] at {ref.name}")
+    if cfg is None:
+        cfg = Config(source=f"defaults (no config file at {ref.name})")
+    cfg.ref = ref
+    return cfg
+
+
+def _parse_toml(raw: bytes, where: str) -> dict[str, Any]:
+    try:
+        return tomllib.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError) as e:
+        raise ConfigError(f"{where}: {e}") from None
 
 
 def _read_toml(path: Path, confine_to: Path | None = None) -> dict[str, Any]:
     try:
         if confine_to is None and not Path(path).is_absolute():
             confine_to = Path.cwd()
-        raw = read_regular_file(path, 1024 * 1024, confine_to=confine_to)
+        raw = read_regular_file(path, MAX_CONFIG_BYTES, confine_to=confine_to)
         return tomllib.loads(raw.decode("utf-8"))
     except (OSError, ValueError, UnicodeDecodeError, RecursionError) as e:
         raise ConfigError(f"{path}: {e}") from None

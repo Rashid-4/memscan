@@ -8,13 +8,71 @@ the server runs.
 from __future__ import annotations
 
 import contextlib
+import re
 import sqlite3
 import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+# 2: rule ids are never reused, and a proposal can be 'overridden' (rejected here, in effect in the repository).
+SCHEMA_VERSION = 2
+
+
+class SchemaError(RuntimeError):
+    """The database cannot be used by this build: a newer build wrote it, or it could not be brought up to date."""
+
+
+_PROPOSALS = """-- A proposal is either sent straight to the server ('direct') or is an entry waiting in a repository's
+-- own inbox ('inbox'). One per text per repository: a decided text is not proposed again.
+-- Ids are never reused, so '#12' in the audit log always means the same proposal.
+CREATE TABLE IF NOT EXISTS proposals(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    fp TEXT NOT NULL,
+    digest TEXT NOT NULL DEFAULT '',  -- of everything a reviewer is shown; a decision applies only to that
+    origin TEXT NOT NULL CHECK(origin IN ('direct', 'inbox')),
+    entry_id TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    type TEXT NOT NULL,
+    paths TEXT NOT NULL DEFAULT '[]',
+    agents TEXT NOT NULL DEFAULT '[]',
+    tags TEXT NOT NULL DEFAULT '[]',
+    supersedes TEXT NOT NULL DEFAULT '[]',
+    expires TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    session TEXT NOT NULL DEFAULT '',
+    taken_from TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    authors TEXT NOT NULL DEFAULT '[]',  -- every address ever named as this text's author here
+    proposed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(
+        status IN ('open', 'approved', 'rejected', 'applied', 'merged', 'withdrawn', 'overridden')
+    ),
+    findings TEXT NOT NULL DEFAULT '[]',
+    blocked INTEGER NOT NULL DEFAULT 0,
+    decided TEXT NOT NULL DEFAULT '',
+    applied TEXT NOT NULL DEFAULT '',  -- when the repository carried the decision out
+    note TEXT NOT NULL DEFAULT '',     -- why the repository could not carry it out, if it said so
+    revived INTEGER NOT NULL DEFAULT 0, -- approved although the repository had rejected or retired the text
+    UNIQUE(repo_id, fp)
+);
+"""
+
+_RULES = """-- Ids are never reused, so 'rule 3' in the audit log always means the same rule.
+CREATE TABLE IF NOT EXISTS rules(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo TEXT NOT NULL DEFAULT '*',
+    path TEXT NOT NULL DEFAULT '',
+    reviewers TEXT NOT NULL DEFAULT '[]',
+    min_approvals INTEGER NOT NULL DEFAULT 1,
+    allow_self INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL
+);
+"""
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -103,41 +161,7 @@ CREATE TABLE IF NOT EXISTS dismissed(
     PRIMARY KEY(repo_id, fp)
 ) WITHOUT ROWID;
 
--- A proposal is either sent straight to the server ('direct') or is an entry waiting in a repository's
--- own inbox ('inbox'). One per text per repository: a decided text is not proposed again.
--- Ids are never reused, so '#12' in the audit log always means the same proposal.
-CREATE TABLE IF NOT EXISTS proposals(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
-    fp TEXT NOT NULL,
-    digest TEXT NOT NULL DEFAULT '',  -- of everything a reviewer is shown; a decision applies only to that
-    origin TEXT NOT NULL CHECK(origin IN ('direct', 'inbox')),
-    entry_id TEXT NOT NULL DEFAULT '',
-    body TEXT NOT NULL,
-    type TEXT NOT NULL,
-    paths TEXT NOT NULL DEFAULT '[]',
-    agents TEXT NOT NULL DEFAULT '[]',
-    tags TEXT NOT NULL DEFAULT '[]',
-    supersedes TEXT NOT NULL DEFAULT '[]',
-    expires TEXT NOT NULL DEFAULT '',
-    evidence TEXT NOT NULL DEFAULT '',
-    source TEXT NOT NULL DEFAULT '',
-    session TEXT NOT NULL DEFAULT '',
-    taken_from TEXT NOT NULL DEFAULT '',
-    author TEXT NOT NULL DEFAULT '',
-    authors TEXT NOT NULL DEFAULT '[]',  -- every address ever named as this text's author here
-    proposed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    created TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('open', 'approved', 'rejected', 'applied', 'merged', 'withdrawn')),
-    findings TEXT NOT NULL DEFAULT '[]',
-    blocked INTEGER NOT NULL DEFAULT 0,
-    decided TEXT NOT NULL DEFAULT '',
-    applied TEXT NOT NULL DEFAULT '',  -- when the repository carried the decision out
-    note TEXT NOT NULL DEFAULT '',     -- why the repository could not carry it out, if it said so
-    revived INTEGER NOT NULL DEFAULT 0, -- approved although the repository had rejected or retired the text
-    UNIQUE(repo_id, fp)
-);
-CREATE INDEX IF NOT EXISTS proposals_status ON proposals(status);
+{proposals}CREATE INDEX IF NOT EXISTS proposals_status ON proposals(status);
 
 CREATE TABLE IF NOT EXISTS reviews(
     id INTEGER PRIMARY KEY,
@@ -149,18 +173,7 @@ CREATE TABLE IF NOT EXISTS reviews(
     UNIQUE(proposal_id, user_id)
 );
 
-CREATE TABLE IF NOT EXISTS rules(
-    id INTEGER PRIMARY KEY,
-    repo TEXT NOT NULL DEFAULT '*',
-    path TEXT NOT NULL DEFAULT '',
-    reviewers TEXT NOT NULL DEFAULT '[]',
-    min_approvals INTEGER NOT NULL DEFAULT 1,
-    allow_self INTEGER NOT NULL DEFAULT 0,
-    note TEXT NOT NULL DEFAULT '',
-    created TEXT NOT NULL
-);
-
--- The audit log. Rows are only ever inserted.
+{rules}-- The audit log. Rows are only ever inserted.
 CREATE TABLE IF NOT EXISTS events(
     id INTEGER PRIMARY KEY,
     at TEXT NOT NULL,
@@ -170,7 +183,46 @@ CREATE TABLE IF NOT EXISTS events(
     subject TEXT NOT NULL DEFAULT '',
     detail TEXT NOT NULL DEFAULT ''
 );
-"""
+""".replace("{proposals}", _PROPOSALS + "\n").replace("{rules}", _RULES + "\n\n")
+
+_RULE_NUMBER = re.compile(r"rule (\d{1,12})\Z")
+
+
+def _rebuild(conn: sqlite3.Connection, table: str, ddl: str) -> None:
+    """Give an existing table the definition in `ddl`, keeping its rows and ids. SQLite cannot change a
+    table's constraints in place, so the rows are copied into a new table that then takes its name."""
+    columns = ", ".join(row[1] for row in conn.execute(f"PRAGMA table_info({table})"))
+    conn.execute(ddl.replace(f"CREATE TABLE IF NOT EXISTS {table}(", f"CREATE TABLE {table}__new("))
+    conn.execute(f"INSERT INTO {table}__new({columns}) SELECT {columns} FROM {table}")  # noqa: S608
+    conn.execute(f"DROP TABLE {table}")
+    conn.execute(f"ALTER TABLE {table}__new RENAME TO {table}")
+
+
+def _never_reuse(conn: sqlite3.Connection, table: str, at_least: int) -> None:
+    """Make the next id of an AUTOINCREMENT table larger than `at_least` and than any id it holds."""
+    highest = conn.execute(f"SELECT COALESCE(MAX(id), 0) FROM {table}").fetchone()[0]  # noqa: S608  (fixed names)
+    conn.execute("DELETE FROM sqlite_sequence WHERE name IN (?, ?)", (table, table + "__new"))
+    conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)", (table, max(highest, at_least)))
+
+
+def _to_2(conn: sqlite3.Connection) -> None:
+    """Schema 1 to 2: rule ids are never reused, and proposals may be 'overridden'."""
+    row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'proposals'").fetchone()
+    proposals_seq = int(row[0]) if row else 0
+    # The audit log remembers rules that are gone: their numbers must stay theirs.
+    logged = [
+        int(m.group(1))
+        for (subject,) in conn.execute("SELECT subject FROM events WHERE action IN ('rule.added', 'rule.removed')")
+        if (m := _RULE_NUMBER.match(subject or ""))
+    ]
+    _rebuild(conn, "rules", _RULES)
+    _rebuild(conn, "proposals", _PROPOSALS)
+    conn.execute("CREATE INDEX IF NOT EXISTS proposals_status ON proposals(status)")
+    _never_reuse(conn, "rules", max(logged, default=0))
+    _never_reuse(conn, "proposals", proposals_seq)
+
+
+_MIGRATIONS = {1: _to_2}
 
 
 class Database:
@@ -179,23 +231,86 @@ class Database:
         self.lock = threading.RLock()
         self.conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None, timeout=30)
         self.conn.row_factory = sqlite3.Row
+        self.version = SCHEMA_VERSION
+        self.upgraded_from: int | None = None  # the schema this file had before this build brought it up to date
         with self.lock:
-            self.conn.execute("PRAGMA journal_mode=WAL")
-            self.conn.execute("PRAGMA foreign_keys=ON")
-            self.conn.execute("PRAGMA synchronous=NORMAL")
-            self.conn.executescript(_SCHEMA)
-            found = self.one("SELECT value FROM meta WHERE key = 'schema'")
-            if found is None:
-                self.run("INSERT INTO meta(key, value) VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
-            elif int(found["value"]) > SCHEMA_VERSION:
+            try:
+                # The first statement is where a file that is not a database is found out: from here on,
+                # a failure must not leave the connection open behind it.
+                self.conn.execute("PRAGMA journal_mode=WAL")
+                self.conn.execute("PRAGMA synchronous=NORMAL")
+                self._prepare()
+                self.conn.execute("PRAGMA foreign_keys=ON")
+            except BaseException:
                 self.conn.close()
-                raise RuntimeError(
-                    f"{self.path} was written by a newer memscan Team (schema {found['value']}); upgrade the server"
+                raise
+
+    def _prepare(self) -> None:
+        """Create the tables, or bring an older database up to this build's schema.
+
+        Foreign keys are still off here: rebuilding a table drops the old one, which must not take the rows
+        that refer to it along. Each step is one transaction, so a failed upgrade leaves the database as it
+        was."""
+        fresh = self.conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'meta'").fetchone() is None
+        if fresh:
+            self.conn.executescript(_SCHEMA)
+            self.conn.execute("INSERT INTO meta(key, value) VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
+            return
+        found = self.conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
+        try:
+            version = int(found[0]) if found is not None else 1
+        except ValueError:
+            raise SchemaError(f"{self.path} is not a memscan Team database this build can read") from None
+        if version > SCHEMA_VERSION:
+            raise SchemaError(
+                f"{self.path} was written by a newer memscan Team (schema {version}; this build reads up to "
+                f"{SCHEMA_VERSION}). Upgrade the server, or restore the backup taken before the upgrade"
+            )
+        if version < SCHEMA_VERSION:
+            self.upgraded_from = version
+        while version < SCHEMA_VERSION:
+            step = _MIGRATIONS.get(version)
+            if step is None:
+                raise SchemaError(f"{self.path} has schema {version}, which this build cannot upgrade")
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                step(self.conn)
+                version += 1
+                self.conn.execute(
+                    "INSERT INTO meta(key, value) VALUES ('schema', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (str(version),),
                 )
+                if self.conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise SchemaError(f"{self.path} could not be upgraded to schema {version}: rows would be orphaned")
+            except BaseException:
+                self.conn.execute("ROLLBACK")
+                raise
+            self.conn.execute("COMMIT")
+        self.conn.executescript(_SCHEMA)  # anything a newer build added that needs no rebuild
 
     def close(self) -> None:
+        """Fold the write-ahead log into the database file and close it, so that a stopped server leaves
+        one file that is whole."""
         with self.lock, contextlib.suppress(sqlite3.Error):
+            with contextlib.suppress(sqlite3.Error):
+                # PASSIVE never waits: a command run beside a live server must not hang on it. With no
+                # other connection open it moves everything, and closing then removes the log.
+                self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
             self.conn.close()
+
+    def writable(self) -> bool:
+        """True if a change can be written right now: the disk is not full or read-only, and nothing else
+        holds the database."""
+        try:
+            with self.tx():
+                self.conn.execute(
+                    "INSERT INTO meta(key, value) VALUES ('probe', '1') "
+                    "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1"
+                )
+        except sqlite3.Error:
+            return False
+        return True
 
     @contextlib.contextmanager
     def tx(self) -> Iterator[None]:

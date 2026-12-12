@@ -319,6 +319,17 @@ def _small_text(path: Path) -> str:
         return ""
 
 
+def _same_file(a: Path, b: Path) -> bool:
+    """True if two paths are one file: a symlink either way, also to a file that does not exist yet, or a
+    hard link. Nothing is read."""
+    try:
+        if os.path.realpath(a) == os.path.realpath(b):
+            return True
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return False
+
+
 def carriers(agent: str, store: Store) -> list[tuple[str, bool]]:
     """(other configured agent whose files this agent also loads, whether it loads the nested ones too)."""
     configured = set(store.settings.agents)
@@ -326,10 +337,14 @@ def carriers(agent: str, store: Store) -> list[tuple[str, bool]]:
     out = [(other, True) for other in _ALSO_READS.get(agent, ()) if other in configured]
     if agent == "claude" and "agents-md" in configured:
         # Claude Code reads AGENTS.md itself only when the repository has no CLAUDE.md. With a CLAUDE.md,
-        # it sees AGENTS.md only through an '@AGENTS.md' import, and that covers the root file alone.
-        if not any(os.path.lexists(root / name) for name in _CLAUDE_FILES):
+        # it sees AGENTS.md only through an '@AGENTS.md' import, or because the two are one file (a link
+        # either way, a common setup); both cover the root file alone.
+        present = [name for name in _CLAUDE_FILES if os.path.lexists(root / name)]
+        if not present:
             out.append(("agents-md", True))
-        elif any(_IMPORTS_AGENTS_MD.search(_small_text(root / name)) for name in _CLAUDE_FILES):
+        elif any(_same_file(root / name, root / "AGENTS.md") for name in present) or any(
+            _IMPORTS_AGENTS_MD.search(_small_text(root / name)) for name in present
+        ):
             out.append(("agents-md", False))
     if agent == "gemini" and "agents-md" in configured:
         # Gemini CLI reads AGENTS.md only when context.fileName names it.
@@ -568,27 +583,59 @@ def apply(store: Store, changes: list[Change]) -> None:
     if store.log_unreadable:
         # With no log, no approval is known, and "nothing is approved" would empty every agent file.
         raise StoreError(f"{STORE_DIR}/decisions.log could not be read, so nothing was written; fix the log first")
-    for c in changes:
-        if c.action == "ok":
-            continue
-        target = _resolve_target(store.root, c.path, c.kind)
-        if c.action == "remove" and (c.kind == "file" or not c.text.strip("\ufeff \t\r\n")):
-            with contextlib.suppress(FileNotFoundError):
-                target.unlink()
-            continue
-        if target.parent.exists() and not target.parent.is_dir():
-            raise StoreError(f"cannot write {c.path}: {target.parent.name} is a file, not a directory")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        mode = None
-        with contextlib.suppress(OSError):
-            mode = target.stat().st_mode
-        atomic_write_bytes(target, c.text.encode("utf-8"), mode)
     kept = sorted({(c.kind, c.path) for c in changes if c.action != "remove"})
+    listing = "".join(f"{kind} {rel}\n" for kind, rel in kept).encode("utf-8")
     manifest = store.dir / MANIFEST
-    if os.path.lexists(manifest) and (manifest.is_symlink() or not manifest.is_file()):
-        raise StoreError(f"{STORE_DIR}/{MANIFEST} is not a regular file; refusing to write through it")
+    if all(c.action == "ok" for c in changes) and read_small_file(manifest, 1024 * 1024) == listing:
+        return  # nothing to write: a sync that changes nothing touches nothing, and needs no lock
     os.makedirs(store.dir, exist_ok=True)
-    atomic_write_bytes(manifest, "".join(f"{kind} {rel}\n" for kind, rel in kept).encode("utf-8"))
+    with store.locked():
+        for c in changes:
+            if c.action == "ok":
+                continue
+            target = _resolve_target(store.root, c.path, c.kind)
+            if c.action == "remove" and (c.kind == "file" or not c.text.strip("\ufeff \t\r\n")):
+                with contextlib.suppress(FileNotFoundError):
+                    target.unlink()
+                continue
+            if target.parent.exists() and not target.parent.is_dir():
+                raise StoreError(f"cannot write {c.path}: {target.parent.name} is a file, not a directory")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            mode = None
+            with contextlib.suppress(OSError):
+                mode = target.stat().st_mode
+            if c.kind == "block" and _hard_linked_to_claude(store.root, target):
+                _write_in_place(target, c.text.encode("utf-8"))
+            else:
+                atomic_write_bytes(target, c.text.encode("utf-8"), mode)
+        if os.path.lexists(manifest) and (manifest.is_symlink() or not manifest.is_file()):
+            raise StoreError(f"{STORE_DIR}/{MANIFEST} is not a regular file; refusing to write through it")
+        atomic_write_bytes(manifest, listing)
+
+
+def _hard_linked_to_claude(root: Path, target: Path) -> bool:
+    """True if the file is a hard link shared with one of Claude Code's files at the root (CLAUDE.md and
+    AGENTS.md kept as one file). Writing a new file in its place, as every other write does, would part
+    the two, and Claude would stop seeing the block that was just written."""
+    try:
+        if target.stat().st_nlink < 2:
+            return False
+        return any(
+            other != target and os.path.lexists(other) and not other.is_symlink() and os.path.samefile(other, target)
+            for other in (root / name for name in _CLAUDE_FILES)
+        )
+    except OSError:
+        return False
+
+
+def _write_in_place(target: Path, data: bytes) -> None:
+    """Rewrite a file without replacing it, so every name it has keeps pointing at it."""
+    fd = os.open(target, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def budgets(store: Store, outputs: list[Output] | None = None) -> dict[str, int]:

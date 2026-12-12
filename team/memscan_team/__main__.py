@@ -2,17 +2,27 @@
 
     memscan-team --config team.toml serve
     memscan-team --config team.toml user add ada@acme.dev --name "Ada Lovelace" --role admin  # prints a key once
+    memscan-team --config team.toml user list
+    memscan-team --config team.toml user role ada@acme.dev reviewer
+    memscan-team --config team.toml user disable ada@acme.dev  # and 'user enable'
     memscan-team --config team.toml user key ada@acme.dev      # another sign-in key for them
+    memscan-team --config team.toml user keys ada@acme.dev     # their keys, with the number 'user revoke' takes
+    memscan-team --config team.toml user revoke ada@acme.dev 7
     memscan-team --config team.toml user unlink ada@acme.dev   # let a new single sign-on identity claim the account
     memscan-team --config team.toml repo add acme/web          # prints the repository's token once
+    memscan-team --config team.toml repo list
+    memscan-team --config team.toml repo token acme/web        # a new token; the old one stops working
+    memscan-team --config team.toml repo remove acme/web --yes
     memscan-team --config team.toml audit > audit.csv
 
-(`python -m memscan_team` works in place of `memscan-team`.)
+(`python -m memscan_team` works in place of `memscan-team`.) Every command needs --config: the settings file
+says where the database is, and a command that guessed would work on the wrong one. Everything these commands
+change is written to the audit log as 'cli'.
 
 Configuration (team.toml):
 
     base_url = "https://memory.acme.dev"    # the address people use; cookies and sign-in depend on it
-    data = "/var/lib/memscan-team"          # where team.sqlite3 lives
+    data = "/var/lib/memscan-team"          # where team.sqlite3 lives; a relative path starts at this file
     host = "127.0.0.1"
     port = 8770
     trust_proxy = true                      # the client address is the last X-Forwarded-For entry
@@ -34,22 +44,28 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
+import sqlite3
 import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from . import __version__
+from . import __version__, net
 from .core import ROLES, Team, TeamError
-from .db import Database
+from .db import Database, SchemaError
 from .notify import Webhooks
 from .oidc import Oidc, OidcConfig
-from .server import App, serve
+from .server import App, make_server, run
 
 _KEYS = {"base_url", "data", "host", "port", "trust_proxy", "oidc", "notify"}
 _OIDC_KEYS = {"issuer", "client_id", "client_secret", "allowed_domains", "default_role", "require_verified_email"}
 _NOTIFY_KEYS = {"slack_webhook", "webhook", "webhook_secret"}
+_DOMAIN = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+\Z"
+)
 
 
 class ConfigError(ValueError):
@@ -98,16 +114,31 @@ def load_settings(path: str | None, env: dict[str, str] | None = None) -> Settin
     s.base_url = s.base_url.rstrip("/")
     if not 0 <= s.port <= 65535:
         raise ConfigError("'port' must be between 0 and 65535")
+    if path and not Path(s.data).is_absolute():
+        # Relative to the settings file, not to wherever the command happens to be run from: the same
+        # file must always mean the same database.
+        s.data = str(Path(path).resolve().parent / s.data)
 
     oidc = _table(data, "oidc", _OIDC_KEYS)
+    if "oidc" in data and not oidc:
+        raise ConfigError("[oidc] is empty: set issuer, client_id and client_secret, or remove the table")
     if oidc:
         secret = oidc.get("client_secret") or env.get("MEMSCAN_TEAM_OIDC_SECRET", "")
         domains = oidc.get("allowed_domains", [])
         role = oidc.get("default_role", "member")
         if not all(isinstance(oidc.get(k), str) and oidc.get(k) for k in ("issuer", "client_id")) or not secret:
             raise ConfigError("[oidc] needs issuer, client_id and client_secret (or MEMSCAN_TEAM_OIDC_SECRET)")
+        if not isinstance(secret, str):
+            raise ConfigError("[oidc] client_secret is text")
+        # Everything that can be checked without asking the provider is checked now, not when the first
+        # person tries to sign in.
+        issuer = urlsplit(oidc["issuer"])
+        if not net.allowed(oidc["issuer"]) or issuer.query or issuer.fragment:
+            raise ConfigError("[oidc] issuer must be an https URL, such as https://accounts.google.com")
         if not isinstance(domains, list) or not all(isinstance(d, str) and d for d in domains):
             raise ConfigError("[oidc] allowed_domains is a list of domain names")
+        if not all(_DOMAIN.match(d) for d in domains):
+            raise ConfigError("[oidc] allowed_domains holds domain names such as 'example.com', without '@'")
         if role not in ("member", "reviewer"):
             raise ConfigError("[oidc] default_role is 'member' or 'reviewer'; make administrators by hand")
         verified = oidc.get("require_verified_email", True)
@@ -127,8 +158,10 @@ def load_settings(path: str | None, env: dict[str, str] | None = None) -> Settin
 
 
 def open_team(settings: Settings, *, with_notifications: bool = False) -> Team:
+    """The database named by the settings, created if this is the first run. Anything that stops it being
+    used (a directory that cannot be written, a file that is not a database, a database from a newer
+    build) is a ConfigError with the reason, never a traceback."""
     directory = Path(settings.data)
-    directory.mkdir(parents=True, exist_ok=True)
     notifier = None
     if with_notifications:
         try:
@@ -136,11 +169,24 @@ def open_team(settings: Settings, *, with_notifications: bool = False) -> Team:
         except ValueError as e:
             raise ConfigError(str(e)) from None
     db_path = directory / "team.sqlite3"
-    if not db_path.exists():
-        # Owner-only from the first byte: it holds session and token hashes, and the audit log. SQLite
-        # gives its journal files the same permissions as the database.
-        os.close(os.open(db_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    return Team(Database(db_path), notifier)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        if not db_path.exists():
+            # Owner-only from the first byte: it holds session and token hashes, and the audit log. SQLite
+            # gives its journal files the same permissions as the database.
+            os.close(os.open(db_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except OSError as e:
+        raise ConfigError(
+            f"cannot use the data directory {directory}: {e.strerror or e}. "
+            "Set 'data' in the settings file to a directory this user can write to"
+        ) from None
+    try:
+        db = Database(db_path)
+    except SchemaError as e:
+        raise ConfigError(str(e)) from None
+    except sqlite3.Error as e:
+        raise ConfigError(f"cannot open the database {db_path}: {e}") from None
+    return Team(db, notifier)
 
 
 def build_app(settings: Settings, team: Team) -> App:
@@ -153,68 +199,179 @@ def build_app(settings: Settings, team: Team) -> App:
     return app
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="memscan-team", description="The memscan Team server.")
     parser.add_argument("-V", "--version", action="version", version=f"memscan-team {__version__}")
-    parser.add_argument("--config", metavar="FILE", help="settings file (TOML)")
+    parser.add_argument("--config", metavar="FILE", help="settings file (TOML); every command needs it")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
     sub.add_parser("serve", help="run the server")
-    user = sub.add_parser("user", help="add people and create sign-in keys").add_subparsers(
-        dest="action", required=True
+    email = "the person's email address"
+    slug = "the repository's name on this server, such as acme/web"
+
+    user = sub.add_parser("user", help="people and their sign-in keys").add_subparsers(
+        dest="action", metavar="ACTION", required=True
     )
     add = user.add_parser("add", help="add a person and print their first sign-in key")
-    add.add_argument("email")
-    add.add_argument("--name", default="")
-    add.add_argument("--role", choices=ROLES, default="member")
+    add.add_argument("email", help=email)
+    add.add_argument("--name", default="", help="their name, as reviewers will see it")
+    add.add_argument("--role", choices=ROLES, default="member", help="what they may do (default: member)")
+    user.add_parser("list", help="list everyone, with role, state and number of keys")
+    role = user.add_parser("role", help="change someone's role")
+    role.add_argument("email", help=email)
+    role.add_argument("role", choices=ROLES, help="their new role")
+    for name, text in (
+        ("disable", "stop someone signing in; their sessions end and their keys are refused"),
+        ("enable", "let a disabled person sign in again"),
+        ("keys", "list someone's sign-in keys"),
+        ("unlink", "let the next single sign-on with this address claim the account"),
+    ):
+        user.add_parser(name, help=text).add_argument("email", help=email)
     key = user.add_parser("key", help="print a new sign-in key for someone")
-    key.add_argument("email")
-    key.add_argument("--label", default="")
-    unlink = user.add_parser("unlink", help="let the next single sign-on with this address claim the account")
-    unlink.add_argument("email")
-    repo = sub.add_parser("repo", help="connect repositories").add_subparsers(dest="action", required=True)
-    repo.add_parser("add", help="connect a repository and print its token").add_argument("slug")
-    sub.add_parser("audit", help="print the audit log as CSV")
-    args = parser.parse_args(argv)
+    key.add_argument("email", help=email)
+    key.add_argument("--label", default="", help="a name for the key, so its owner can tell their keys apart")
+    revoke = user.add_parser("revoke", help="revoke one of someone's sign-in keys")
+    revoke.add_argument("email", help=email)
+    revoke.add_argument("key", type=int, metavar="NUMBER", help="the key's number, from 'user keys'")
 
+    repo = sub.add_parser("repo", help="repositories and their CI tokens").add_subparsers(
+        dest="action", metavar="ACTION", required=True
+    )
+    repo.add_parser("add", help="connect a repository and print its token").add_argument("slug", help=slug)
+    repo.add_parser("list", help="list connected repositories")
+    repo.add_parser("token", help="print a new CI token; the old one stops working").add_argument("slug", help=slug)
+    remove = repo.add_parser("remove", help="disconnect a repository; its proposals and reviews are deleted")
+    remove.add_argument("slug", help=slug)
+    remove.add_argument("--yes", action="store_true", help="really delete its proposals and reviews here")
+    sub.add_parser("audit", help="print the audit log as CSV")
+    return parser
+
+
+def _person(team: Team, email: str) -> dict[str, Any]:
+    found = team.user_by_email(email)
+    if found is None:
+        raise TeamError("no one here has that email")
+    return found
+
+
+def _user_command(team: Team, args: argparse.Namespace) -> None:
+    """People and keys, from the command line. Whatever changes is logged as 'cli'; so is what is read,
+    because the lists name everyone."""
+    if args.action == "add":
+        person = team.add_user(args.email, args.name, args.role, actor="cli")
+        print(f"Added {person['email']} as {person['role']}. Their sign-in key, shown once:")
+        print(team.new_key(person["id"], "first sign-in", actor="cli"))
+        return
+    if args.action == "list":
+        people = team.users()
+        team.log("cli", "user.listed", detail=f"{len(people)} people")
+        for u in people:
+            state = "disabled" if u["disabled"] else "active"
+            print(f"{u['email']:<40} {u['role']:<9} {state:<9} {u['key_count']} key(s)  {u['name']}".rstrip())
+        return
+    person = _person(team, args.email)
+    if args.action == "role":
+        changed = team.update_user(person["id"], role=args.role, actor="cli")
+        print(f"{changed['email']} is now {changed['role']}.")
+    elif args.action in ("disable", "enable"):
+        changed = team.update_user(person["id"], disabled=args.action == "disable", actor="cli")
+        print(
+            f"{changed['email']} is disabled: their sessions have ended and their keys are refused."
+            if changed["disabled"]
+            else f"{changed['email']} can sign in again."
+        )
+    elif args.action == "keys":
+        keys = team.keys(person["id"])
+        team.log("cli", "key.listed", subject=person["email"], detail=f"{len(keys)} key(s)")
+        for k in keys:
+            print(f"{k['id']:<6} created {k['created']}  last used {k['last_used'] or 'never'}  {k['label']}".rstrip())
+        if not keys:
+            print(f"{person['email']} has no sign-in keys.")
+    elif args.action == "revoke":
+        if not any(k["id"] == args.key for k in team.keys(person["id"])):
+            raise TeamError(f"{person['email']} has no key number {args.key}; see 'user keys {person['email']}'")
+        team.revoke_key(args.key, None, operator="cli")
+        print(f"Revoked key {args.key} of {person['email']}. Sessions it opened have ended.")
+    elif args.action == "unlink":
+        team.unlink_subject(person["id"], actor="cli")
+        print(f"Unlinked {person['email']} from its identity at the provider.")
+    else:
+        print(team.new_key(person["id"], args.label, actor="cli"))
+
+
+def _repo_command(team: Team, args: argparse.Namespace) -> None:
+    if args.action == "add":
+        _repo, token = team.add_repo(args.slug, actor="cli")
+        print(f"Connected {args.slug}. Store this as the MEMSCAN_TEAM_TOKEN secret in its CI; it is shown once:")
+        print(token)
+    elif args.action == "list":
+        repos = team.overview()["repos"]
+        team.log("cli", "repo.listed", detail=f"{len(repos)} repositories")
+        for r in repos:
+            pushed = f"last push {r['pushed']}" if r["pushed"] else "never pushed"
+            print(f"{r['slug']:<40} scan {r['gate']:<8} {r['memories']} in effect  {r['open']} to review  {pushed}")
+    elif args.action == "token":
+        token = team.rotate_repo_token(args.slug, actor="cli")
+        print(f"A new token for {args.slug}. The old one has stopped working; save this as its CI secret now:")
+        print(token)
+    else:
+        team.repo(args.slug)  # say "no such repository" before asking for --yes
+        if not args.yes:
+            raise TeamError(
+                f"this deletes every proposal and review of {args.slug} on this server (the repository itself "
+                "is not touched, and the audit log keeps its rows). Add --yes to go ahead"
+            )
+        team.remove_repo(args.slug, actor="cli")
+        print(f"Disconnected {args.slug}. Its token no longer works.")
+
+
+def _serve(settings: Settings, team: Team) -> None:
+    app = build_app(settings, team)
+    try:
+        server = make_server(app, settings.host, settings.port)
+    except OSError as e:
+        raise ConfigError(
+            f"cannot listen on {settings.host} port {settings.port}: {e.strerror or e}. "
+            "Is another server running there, or is 'host' not an address of this machine?"
+        ) from None
+    if not team.db.one("SELECT 1 AS x FROM users WHERE role = 'admin' AND disabled = 0"):
+        print("No administrator yet. Create one with: memscan-team user add EMAIL --role admin", file=sys.stderr)
+    if app.secure and not settings.trust_proxy:
+        print(
+            "trust_proxy is off, so every request appears to come from the proxy and the rate limits "
+            "are shared by everyone. Set trust_proxy = true if all traffic comes through your own proxy.",
+            file=sys.stderr,
+        )
+    run(server, lambda at: print(f"memscan Team at {settings.base_url} (listening on {at})", file=sys.stderr))
+    flush = getattr(team.notifier, "flush", None)
+    if callable(flush):
+        flush(3.0)  # notifications already queued get a moment to leave
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    if not args.config:
+        # Without it the database would be wherever the command was run from: a second, empty one.
+        print(
+            "memscan-team: say which server with --config FILE (its settings file). Nothing was read or created.",
+            file=sys.stderr,
+        )
+        return 2
     team = None
     try:
         settings = load_settings(args.config)
         team = open_team(settings, with_notifications=args.command == "serve")
-        if args.command == "serve":
-            app = build_app(settings, team)
-            if not team.db.one("SELECT 1 AS x FROM users WHERE role = 'admin' AND disabled = 0"):
-                print(
-                    "No administrator yet. Create one with: memscan-team user add EMAIL --role admin", file=sys.stderr
-                )
-            if app.secure and not settings.trust_proxy:
-                print(
-                    "trust_proxy is off, so every request appears to come from the proxy and the rate limits "
-                    "are shared by everyone. Set trust_proxy = true if all traffic comes through your own proxy.",
-                    file=sys.stderr,
-                )
-            serve(
-                app,
-                settings.host,
-                settings.port,
-                lambda at: print(f"memscan Team at {settings.base_url} (listening on {at})", file=sys.stderr),
+        if team.db.upgraded_from is not None:
+            print(
+                f"memscan-team: brought the database up to date (schema {team.db.upgraded_from} to "
+                f"{team.db.version}). Versions older than this one can no longer open it.",
+                file=sys.stderr,
             )
-        elif args.command == "user" and args.action == "add":
-            person = team.add_user(args.email, args.name, args.role, actor="cli")
-            print(f"Added {person['email']} as {person['role']}. Their sign-in key, shown once:")
-            print(team.new_key(person["id"], "first sign-in", actor="cli"))
+        if args.command == "serve":
+            _serve(settings, team)
         elif args.command == "user":
-            found = team.user_by_email(args.email)
-            if found is None:
-                raise TeamError("no one here has that email")
-            if args.action == "unlink":
-                team.unlink_subject(found["id"], actor="cli")
-                print(f"Unlinked {found['email']} from its identity at the provider.")
-            else:
-                print(team.new_key(found["id"], args.label, actor="cli"))
+            _user_command(team, args)
         elif args.command == "repo":
-            _repo, token = team.add_repo(args.slug, actor="cli")
-            print(f"Connected {args.slug}. Store this as the MEMSCAN_TEAM_TOKEN secret in its CI; it is shown once:")
-            print(token)
+            _repo_command(team, args)
         elif args.command == "audit":
             sys.stdout.write(team.events_csv())
     except (ConfigError, TeamError) as e:

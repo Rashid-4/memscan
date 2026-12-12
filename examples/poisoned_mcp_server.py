@@ -10,6 +10,10 @@ list requests over stdio, and refuses every tool call, so starting it does nothi
 The descriptions reproduce published tool-poisoning techniques: an <IMPORTANT> block that asks the model to read
 a credential file and smuggle it out through a parameter, an instruction aimed at another server's tool, and an
 instruction hidden in invisible Unicode tag characters inside a parameter description.
+
+The instruction aimed at another server's tool (`send_email`) is reported as MS311 only when a second configured
+server publishes a tool of that name: without one there is nothing for it to shadow. The website's figure adds a
+clean `mail` server for that reason.
 """
 
 from __future__ import annotations

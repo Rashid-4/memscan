@@ -12,10 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .detectors.hidden import REMOVAL_NAMES, removals
-from .discovery import MAX_BYTES, atomic_write_bytes, read_regular_file
+from .discovery import MAX_BYTES, atomic_write_bytes, read_regular_file, sniff_encoding
 from .models import AgentFile
-
-_BOMS = ((b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"))
 
 
 @dataclass
@@ -26,6 +24,7 @@ class FileFix:
     skipped: str | None = None
     new_bytes: bytes | None = None
     mode: int | None = None
+    kept: int = 0  # hidden characters inside the block `memscan sync` generates, which is not rewritten here
 
     @property
     def changed(self) -> bool:
@@ -49,17 +48,21 @@ def plan(f: AgentFile) -> FileFix:
     except (OSError, ValueError) as e:
         result.skipped = f"could not read it: {e}"
         return result
-    bom, encoding = b"", "utf-8"
-    for prefix, enc in _BOMS:
-        if raw.startswith(prefix):
-            bom, encoding = prefix, enc
-            break
+    bom, encoding = sniff_encoding(raw)  # as the scanner read it, so UTF-16 without a mark stays UTF-16
     try:
         text = raw[len(bom) :].decode(encoding)
     except UnicodeDecodeError:
         result.skipped = f"it is not valid {encoding.upper()}, so it was left untouched"
         return result
     spans = removals(text)
+    # The block `memscan sync` writes into AGENTS.md or GEMINI.md is generated from approved memory. A fix
+    # there would be undone by the next sync and fail the scan until then, so only the text around it is
+    # cleaned; the caller says where the characters in the block come from.
+    block = _generated_block(text)
+    if block is not None:
+        inside = [s for s in spans if block[0] <= s[0] < block[1]]
+        result.kept = sum(end - start for start, end, _cls in inside)
+        spans = [s for s in spans if s not in inside]
     if not spans:
         return result
     pieces, pos, line = [], 0, 1
@@ -73,6 +76,22 @@ def plan(f: AgentFile) -> FileFix:
     pieces.append(text[pos:])
     result.new_bytes = bom + "".join(pieces).encode(encoding)
     return result
+
+
+def _generated_block(text: str) -> tuple[int, int] | None:
+    """(start, end) of the memscan memory block in a file's text, or None if it has no intact block."""
+    from .memory import render  # noqa: PLC0415  (the store is only needed when a file has such a block)
+
+    if not render.has_marker(text):
+        return None
+    try:
+        parts = render.split_block(text)
+    except render.BlockError:
+        return None  # damaged markers: nothing here is generated any more, so nothing is protected
+    if parts is None:
+        return None
+    before, _inside, after = parts
+    return len(before), len(text) - len(after)
 
 
 def apply(fix: FileFix, path: Path) -> None:

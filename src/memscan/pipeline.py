@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from . import baseline, config
 from .catalog import RULES
@@ -34,9 +35,19 @@ class Run:
 
 
 def scan(
-    paths: list[str], cfg: config.Config, *, home: bool = False, use_baseline: bool = True, own_config: bool = True
+    paths: list[str],
+    cfg: config.Config,
+    *,
+    home: bool = False,
+    use_baseline: bool = True,
+    own_config: bool = True,
+    explicit_baseline: bool = False,
 ) -> Run:
-    """Scan paths. `own_config` lets a store outside the current directory use its own config file."""
+    """Scan paths. `own_config` lets a store outside the current directory use its own config file.
+
+    When the config was read from a git commit (`cfg.ref`, --config-ref), the baseline is read from that
+    commit as well, unless one was named on the command line (`explicit_baseline`): the branch under test
+    must not be able to accept its own findings."""
     files, warnings = discover(paths, home=home, include=cfg.include, exclude=cfg.exclude)
     result = scan_files(files)
     warnings = warnings + result.warnings
@@ -47,18 +58,31 @@ def scan(
 
     if use_baseline:
         bpath = Path(cfg.baseline or baseline.DEFAULT_NAME)
-        if bpath.exists():
+        data: dict[str, Any] | None = None
+        if cfg.ref is not None and not explicit_baseline:
+            label = f"{bpath} at {cfg.ref.name}"
             try:
-                run.findings, run.suppressed = baseline.apply(baseline.load(bpath), result)
+                raw = config.read_at(cfg.ref, bpath, baseline.MAX_BASELINE_BYTES)
+                data = baseline.parse(raw, label) if raw is not None else None
+            except (config.ConfigError, ValueError) as e:
+                raise BaselineError(f"cannot use baseline {label}: {e}") from None
+            if data is None and cfg.baseline:
+                raise BaselineError(f"baseline file not found at {cfg.ref.name}: {bpath}")
+        elif bpath.exists():
+            label = str(bpath)
+            try:
+                data = baseline.load(bpath)
             except (OSError, ValueError) as e:
                 raise BaselineError(f"cannot use baseline {bpath}: {e}") from None
-            run.baseline = str(bpath)
+        elif cfg.baseline:
+            raise BaselineError(f"baseline file not found: {bpath}")
+        if data is not None:
+            run.findings, run.suppressed = baseline.apply(data, result)
+            run.baseline = label
             # Files the store manages are reviewed through the store; reporting them as drift too is noise.
             run.findings = [
                 f for f in run.findings if not (f.rule.id in ("MS701", "MS704") and _is_managed(f.path, managed))
             ]
-        elif cfg.baseline:
-            raise BaselineError(f"baseline file not found: {bpath}")
 
     if not files:
         where = ", ".join(paths) + (" and your home directory" if home else "")
@@ -67,10 +91,15 @@ def scan(
 
 
 def _memory_settings(root: Path, cfg: config.Config, own_config: bool, warnings: list[str]) -> MemoryConfig:
-    """[memory] settings for a store. One that is not in the current directory has its own config file."""
-    if root == Path(os.path.abspath(".")) or not own_config:
+    """[memory] settings for a store. One that is not in the current directory has its own config file.
+    With --config-ref that file is read from the same commit as the rest of the config, so the store
+    above a subdirectory is checked by the settings the base branch gave it."""
+    here = root == Path(os.path.abspath("."))
+    if here or (not own_config and cfg.ref is None):
         return cfg.memory
     try:
+        if cfg.ref is not None:
+            return config.load_at(cfg.ref, root).memory
         return config.load(None, cwd=root).memory
     except config.ConfigError as e:
         warnings.append(f"using default memory settings for {display_path(root)}: {e}")
@@ -123,11 +152,26 @@ def memory_findings(
         found += more
         warnings += notes
         planned |= {display_path(root / o.path) for o in outputs}
+        # A file the store has already reported as out of step is not reported a second time below.
+        planned |= {f.path for f in more if f.rule.id == "MS804"}
+        # Nor is a second name for a file the store writes (CLAUDE.md hard-linked to AGENTS.md): it is the
+        # same bytes, already checked against the store under its first name.
+        written = {_identity(root / o.path) for o in outputs} - {None}
+        planned |= {f.display for f in files if written and _identity(f.path) in written}
         # Entries and the files memscan owns outright are reviewed through the store, not the baseline.
         managed |= {display_path(store.dir / sub) + "/" for sub in (ENTRIES, INBOX, SHARED)}
         managed |= {display_path(root / o.path) for o in outputs if o.kind == "file"}
     found += policy.unaccounted(files, planned, have_store=bool(roots))
     return found, warnings, managed
+
+
+def _identity(path: Path) -> tuple[int, int] | None:
+    """What makes two names one file, or None if that cannot be told."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if st.st_ino else None
 
 
 def _is_managed(path: str, managed: set[str]) -> bool:

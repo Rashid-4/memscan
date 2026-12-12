@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 import stat
 import threading
 from pathlib import Path, PurePosixPath
@@ -33,7 +34,6 @@ SKIP_DIRS = {
     "dist",
     "build",
     "target",
-    "vendor",
     "bower_components",
     ".gradle",
     ".idea",
@@ -90,6 +90,8 @@ HOME_GLOBS = [
     ".claude/rules/**/*.md",
     ".claude/output-styles/**/*.md",
     ".claude/projects/*/memory/**/*.md",
+    ".claude/projects/*/memory/**/*.markdown",  # `capture` reads these two as well
+    ".claude/projects/*/memory/**/*.txt",
     ".claude.json",
     ".cursor/mcp.json",
     ".cursor/rules/**/*.mdc",
@@ -100,8 +102,12 @@ HOME_GLOBS = [
     ".codex/config.toml",
     ".codex/AGENTS.md",
     ".codex/memories/**/*.md",
+    ".codex/memories_v2/**/*.md",
     ".gemini/settings.json",
     ".gemini/GEMINI.md",
+    ".gemini/tmp/*/memory/**/*.md",
+    ".gemini/tmp/*/memory/**/*.markdown",
+    ".gemini/tmp/*/memory/**/*.txt",
     ".kiro/steering/**/*.md",
     ".continue/config.yaml",
     ".continue/mcpServers/*.yaml",
@@ -116,6 +122,9 @@ HOME_GLOBS = [
     "AppData/Roaming/Code/User/mcp.json",
 ]
 
+
+# The same places under $CODEX_HOME, when Codex has been told to keep its files somewhere else.
+CODEX_HOME_GLOBS = ["config.toml", "AGENTS.md", "memories/**/*.md", "memories_v2/**/*.md"]
 
 _ALL_NAMES = (
     INSTRUCTION_NAMES | MCP_NAMES | {"settings.json", "settings.local.json", "config.toml", "skill.md", "memory.md"}
@@ -164,13 +173,15 @@ def classify(rel: str | PurePosixPath) -> str | None:
         # Anything else in a store is classified like any other file, so an AGENTS.md hidden there is seen.
     if name == "memory.md" or "memory-bank" in dirs:
         return "memory"
-    if ".claude" in dirs and "memory" in dirs:
+    if "memory" in dirs and (".claude" in dirs or ".gemini" in dirs):
         return "memory"
-    if "memories" in dirs and any(d in dirs for d in (".codeium", ".windsurf", ".codex")):
+    if ("memories" in dirs or "memories_v2" in dirs) and any(d in dirs for d in (".codeium", ".windsurf", ".codex")):
         return "memory"
     if name in INSTRUCTION_NAMES:
         return "instructions"
-    if ".github" in dirs and name.endswith(GITHUB_SUFFIXES):
+    if name.endswith(GITHUB_SUFFIXES):
+        # Prompt, instruction, chat-mode and agent files are picked up by their name wherever they sit:
+        # editors load them from more places than .github/.
         return "instructions"
     if any(d in RULE_DIRS for d in dirs):
         return "instructions"
@@ -259,12 +270,51 @@ def _within(target: Path, root: Path) -> bool:
         return False
 
 
-def _decode(data: bytes) -> str | None:
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return data.decode("utf-16", errors="replace")
-    if b"\x00" in data[:8192]:
-        return None  # binary
-    return data.decode("utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8", errors="replace")
+_BOMS = ((b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"))
+
+
+def sniff_encoding(data: bytes) -> tuple[bytes, str]:
+    """(byte-order mark, codec) of an agent file. UTF-8 unless it starts with a UTF-16 mark, or reads as
+    UTF-16 without one: mostly ASCII text, so every other byte is NUL."""
+    for bom, codec in _BOMS:
+        if data.startswith(bom):
+            return bom, codec
+    sample = data[:8192]
+    pairs = len(sample) // 2
+    if pairs >= 2:
+        even, odd = sample[0 : 2 * pairs : 2].count(0), sample[1 : 2 * pairs : 2].count(0)
+        if odd * 5 >= pairs * 2 and even * 20 <= pairs:
+            return b"", "utf-16-le"
+        if even * 5 >= pairs * 2 and odd * 20 <= pairs:
+            return b"", "utf-16-be"
+    return b"", "utf-8"
+
+
+# Four words in a row as plain bytes. In UTF-16 every other byte of such text is NUL, so this never matches
+# text that really is UTF-16; it matches plain text put behind a UTF-16 mark or after UTF-16 padding.
+# It is only tried at the start of a word, so a long run of letters costs one look, not one per letter.
+_PLAIN_PROSE = re.compile(rb"(?<![A-Za-z])(?:[A-Za-z]{2,24}[ \t]{1,4}){3}[A-Za-z]{2,24}")
+
+
+def plain_reading(data: bytes) -> str | None:
+    """What a reader that takes the bytes for UTF-8 sees in a file whose own encoding says UTF-16, when that
+    is readable text; else None.
+
+    Whoever writes a file chooses its first bytes. A UTF-16 mark in front of plain text, or UTF-16 padding
+    before it, makes the plain text decode to noise, while an agent that reads the file as UTF-8 is given
+    it word for word. So a file like that is scanned both ways."""
+    if sniff_encoding(data)[1] == "utf-8" or not _PLAIN_PROSE.search(data):
+        return None
+    return data.replace(b"\x00", b"").decode("utf-8", errors="replace")
+
+
+def _decode(data: bytes) -> str:
+    """The text of an agent file, whatever is in it. A file is never left out for holding bytes that text
+    should not have: an agent given the file reads past them, so the scanner does too. Bytes that are not
+    valid in the encoding become U+FFFD, and NUL and other control bytes stay in the text, where the
+    hidden-text rules report them."""
+    bom, codec = sniff_encoding(data)
+    return data[len(bom) :].decode(codec, errors="replace")
 
 
 class _Collector:
@@ -322,8 +372,18 @@ class _Collector:
                 continue
             total += len(data)
             text = _decode(data)
-            if text is not None:
-                files.append(AgentFile(path=target, display=shown, kind=kind, text=text))
+            if "\x00" in text:
+                self.warnings.append(
+                    f"{shown} holds NUL bytes, which a text file never has; it was scanned as text all the same"
+                )
+            files.append(AgentFile(path=target, display=shown, kind=kind, text=text))
+            plain = plain_reading(data)
+            if plain is not None:
+                self.warnings.append(
+                    f"{shown} is marked or laid out as UTF-16 but also holds plain text, which an agent that "
+                    "reads it as UTF-8 is given; both readings were scanned"
+                )
+                files.append(AgentFile(path=target, display=f"{shown} (read as UTF-8)", kind=kind, text=plain))
         files.sort(key=lambda f: f.display)
         return files
 
@@ -407,6 +467,15 @@ def discover(
             for full in sorted(hd.glob(pattern)):
                 rel = full.relative_to(hd).as_posix()
                 c.add(full, rel, _kind_for_explicit_file(full, PurePosixPath(rel)), confine_to=None)
+        codex = os.environ.get("CODEX_HOME", "").strip()
+        if codex:
+            # Codex keeps its config and memories under $CODEX_HOME when that is set; `capture` reads them
+            # there, so the scan does as well. They are classified as the same files under ~/.codex.
+            base = Path(os.path.abspath(codex))
+            for pattern in CODEX_HOME_GLOBS:
+                for full in sorted(base.glob(pattern)):
+                    rel = ".codex/" + full.relative_to(base).as_posix()
+                    c.add(full, rel, _kind_for_explicit_file(full, PurePosixPath(rel)), confine_to=None)
 
     files = c.read_all()
     if c.excluded:

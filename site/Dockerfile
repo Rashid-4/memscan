@@ -7,6 +7,7 @@ WORKDIR /src
 COPY src ./src
 COPY examples ./examples
 COPY site ./site
+COPY LICENSE ./LICENSE
 RUN python -P site/build.py
 
 FROM python:3.13-slim

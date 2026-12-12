@@ -192,7 +192,10 @@ class Server:
             limit = args.get("limit", 8)
             if isinstance(limit, bool) or not isinstance(limit, int):
                 raise ValueError("'limit' must be a number")
-            entries = self.store.loaded(self.agent, self._path(args))
+            # With a path, what applies there. Without one, everything this agent may be told anywhere:
+            # a search has to find a memory before anyone knows its path. Each result names its scope.
+            path = self._path(args)
+            entries = self.store.searchable(self.agent) if path is None else self.store.loaded(self.agent, path)
             found = search(entries, query[:500], max(1, min(limit, MAX_RESULTS)))
             return (_format(found) if found else "No approved memory matches that."), False
         if name == "memory_context":

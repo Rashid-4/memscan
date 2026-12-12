@@ -5,6 +5,8 @@
       <p>Start</p>
       <a href="#install">Install</a>
       <a href="#quick-start">Quick start</a>
+      <a href="#init">What init writes</a>
+      <a href="#existing">Start from an existing file</a>
       <p>Memory</p>
       <a href="#memory">How the store works</a>
       <a href="#capture">Capture and propose</a>
@@ -32,9 +34,14 @@
       <a href="#other-ci">Other CI</a>
       <a href="#formats">Output formats</a>
       <a href="#exit-codes">Exit codes</a>
+      <a href="#environment">Environment variables</a>
       <p>Reference</p>
       <a href="#safety">Safety guarantees</a>
       <a href="#limits">Limitations</a>
+      <a href="#sizes">Size limits</a>
+      <a href="#troubleshooting">Troubleshooting</a>
+      <a href="#remove">Upgrade and remove</a>
+      <a href="/commands/">Commands</a>
       <a href="/rules/">Rules</a>
     </nav>
   </div>
@@ -84,7 +91,7 @@ git add -A &amp;&amp; git commit -m "Add reviewed agent memory"</pre>
 
     <h2 id="capture">Capture and propose</h2>
     <p>There are three ways a memory reaches the inbox.</p>
-    <p><strong>From what agents saved on your machine.</strong> <code>memscan capture</code> reads Claude Code’s auto memory for this repository (<code>~/.claude/projects/&lt;project&gt;/memory</code>) and Gemini CLI’s project notes (<code>~/.gemini/tmp/&lt;project&gt;/memory</code>). Add <code>--from codex</code> for Codex CLI’s generated memories, or <code>--from FILE</code> for a Markdown file, a directory of them, or a JSON or JSON Lines export such as Mem0’s list response, Zep’s edges or the MCP memory server’s <code>memory.jsonl</code>.</p>
+    <p><strong>From what agents saved on your machine.</strong> <code>memscan capture</code> reads Claude Code’s auto memory for this repository (<code>~/.claude/projects/&lt;project&gt;/memory</code>) and Gemini CLI’s project notes (<code>~/.gemini/tmp/&lt;project&gt;/memory</code>). Add <code>--from codex</code> for Codex CLI’s generated memories (they span every project on the machine, so they count as personal: add <code>--include-personal</code> to propose them), or <code>--from FILE</code> for a Markdown file, a directory of them, or a JSON or JSON Lines export such as Mem0’s list response, Zep’s edges or the MCP memory server’s <code>memory.jsonl</code>.</p>
 <pre>memscan capture --dry-run             # show what would be proposed
 memscan capture                       # Claude Code and Gemini CLI, this repository
 memscan capture --from export.json    # anything else</pre>
@@ -93,17 +100,24 @@ memscan capture --from export.json    # anything else</pre>
 memscan add "Server components by default." --path "apps/web/**" --expires 180d
 memscan add "Use bun, not pnpm." --supersedes mem_56bd551e63 --approve</pre>
     <p><strong>From an agent while it works</strong>, through the <a href="#serve">MCP server</a>.</p>
-    <p>Every proposal is scanned before it is written. Text with a finding at or above <code>block-on</code> (high by default), such as a credential, hidden characters or an instruction aimed at the agent, is refused and never reaches the repository; <code>--allow-flagged</code> puts it in the inbox for review instead. A memory that is already stored, or that someone rejected or retired, is not proposed again unless you pass <code>--again</code>. Memories about you personally (Claude Code’s <code>user</code> type) are left out unless you pass <code>--include-personal</code>.</p>
+    <p>Every proposal is scanned before it is written. Text with a finding at or above <code>block-on</code> (high by default), such as a credential, hidden characters or an instruction aimed at the agent, is refused and never reaches the repository; <code>--allow-flagged</code> puts it in the inbox for review instead. A memory that is already stored, or that someone rejected or retired, is not proposed again; <code>memscan add --again</code> proposes such a memory once more. Memories about you personally (Claude Code’s <code>user</code> type, Codex’s memories and Gemini CLI’s older global notes) are left out unless you pass <code>--include-personal</code>.</p>
+
+    <h2 id="existing">Start from an existing file</h2>
+    <p>Most repositories already have a hand-written <code>CLAUDE.md</code> or <code>AGENTS.md</code>. Turn its rules into proposals, review them, and let memscan write them from then on:</p>
+<pre>memscan capture --from CLAUDE.md --dry-run   # each bullet or paragraph becomes one proposal
+memscan capture --from CLAUDE.md
+memscan review</pre>
+    <p>Once a rule is approved, delete that line from the hand-written file. memscan writes it into the agent’s files itself, and an agent that is told the same thing twice spends tokens on the repeat. Text you leave in the file is not touched: memscan only rewrites the block between its own markers and the files it names <code>memscan-*</code>.</p>
 
     <h2 id="review">Review</h2>
 <pre>memscan console         # a local web app
-memscan review          # one proposal at a time in the terminal
+memscan review          # one proposal at a time in the terminal: [a]pprove [r]eject [e]dit [s]kip [q]uit
 memscan approve ID...   # or --all
 memscan reject ID... --reason "we use a tests/ directory"</pre>
     <p>For each proposal you see who proposed it and through which agent and session, where it would be loaded, what the scanner found, and any approved memory it repeats or contradicts. Approving stamps the entry with your git identity, moves it to <code>entries/</code>, records the decision and syncs the agent files. Use <code>--no-sync</code> to leave the agent files for later.</p>
     <p>The console listens on <code>127.0.0.1</code> only. It needs the session token from the address memscan prints, checks the <code>Host</code> header to defeat DNS rebinding, accepts changes only as JSON from its own origin, and never inserts memory text into the page as HTML. Every decision names the revision of the entry that was on screen, so if the file changes underneath you the console refuses and shows the new text. It edits your working tree, exactly as the commands do; committing is still up to you.</p>
     <p>Approved memory is changed with <code>memscan retire ID</code> and <code>memscan renew ID --expires 180d</code>. To change its text, edit the entry file and run <code>memscan approve ID</code> again: an edited entry has no approval on record, so it stops being written to agents until someone approves the new text.</p>
-    <p class="callout"><strong>Who approved it?</strong> The approver is the git identity of whoever ran the command, written into the entry and the log. An entry and its record in the log are both files, so someone who can edit both can forge an approval. What enforces review is who may merge changes to <code>.memory/</code>: add it to <code>CODEOWNERS</code> with branch protection. With <code>second-reviewer = true</code>, memscan also refuses an approval by the person who proposed the memory, and CI fails if one is committed.</p>
+    <p class="callout"><strong>Who approved it?</strong> The approver is whoever ran the command: <code>$MEMSCAN_AUTHOR</code> when it is set, otherwise the git <code>user.name</code> and <code>user.email</code>, otherwise the login name. It is written into the entry and the log. An entry and its record in the log are both files, so someone who can edit both can forge an approval. What enforces review is who may merge changes to <code>.memory/</code>: add it to <code>CODEOWNERS</code> with branch protection. With <code>second-reviewer = true</code>, memscan also refuses an approval by the person who proposed the memory, and CI fails if one is committed.</p>
 
     <h2 id="sync">Sync to agents</h2>
     <p><code>memscan sync</code> writes approved memory into the files each agent loads. Choose the agents in <code>.memscan.toml</code>:</p>
@@ -128,7 +142,7 @@ agents = ["agents-md", "claude"]</pre>
       <li>Claude Code (2.1.277 and later) reads <code>AGENTS.md</code> itself when the repository has no <code>CLAUDE.md</code>. With a <code>CLAUDE.md</code> it gets its own rule files, unless that file imports <code>@AGENTS.md</code>, in which case only directory-scoped memory is written as Claude rules.</li>
       <li>Gemini CLI reads <code>AGENTS.md</code> only if <code>context.fileName</code> in <code>.gemini/settings.json</code> names it.</li>
     </ul>
-    <p>memscan owns the files it names <code>memscan-*</code> and the text between its markers in <code>AGENTS.md</code> and <code>GEMINI.md</code>. It never touches anything else, refuses to write through a symlink that leaves the repository, and leaves a file alone if its markers are damaged. Output is ordered by title and does not depend on the date, so two branches that each add a memory merge cleanly and <code>memscan sync --check</code> gives the same answer for the same commit.</p>
+    <p>memscan owns the files it names <code>memscan-*</code> and the text between its markers in <code>AGENTS.md</code> and <code>GEMINI.md</code>. It never touches anything else, refuses to write through a symlink that leaves the repository, and leaves a file alone if its markers are damaged. Output is ordered by title and does not depend on the date, so <code>memscan sync --check</code> gives the same answer for the same commit, and two branches that each add a memory usually merge without trouble. If both add neighbouring lines to one generated file, git reports a conflict there: take either side and run <code>memscan sync</code>, which rewrites the file from the store.</p>
 <pre>memscan sync --check                          # exit 1 if any agent file is out of date
 memscan context --agent claude --path apps/web/page.tsx   # what applies there</pre>
 
@@ -170,7 +184,7 @@ Use pnpm, not npm. The lockfile is pnpm-lock.yaml.</pre>
     "memory": { "command": "memscan", "args": ["serve"] }
   }
 }</pre>
-    <p>Put that in <code>.mcp.json</code> (Claude Code), <code>.cursor/mcp.json</code> or your agent’s equivalent. The server is optional: agents get approved memory from their instruction files whether or not it runs. One session may make at most 30 proposals, so an agent stuck in a loop cannot flood review.</p>
+    <p>Put that in <code>.mcp.json</code> (Claude Code), <code>.cursor/mcp.json</code> or your agent’s equivalent. The server is optional: agents get approved memory from their instruction files whether or not it runs. One session may make at most 30 proposals, so an agent stuck in a loop cannot flood review. A search returns memory scoped to a path as well, saying which paths it applies to; pass a path to get only what applies there.</p>
 
     <h2 id="health">Health and tests</h2>
 <pre>memscan audit                       # score this repository's approved memory
@@ -204,7 +218,8 @@ name = "platform"
 path = "../platform"        # or a directory on disk</pre>
 <pre>memscan pull                # copies approved entries into .memory/shared/, writes .memory/sources.lock</pre>
     <p>Only approved, valid entries are copied, each is scanned, and a source with a blocking finding is refused whole. The lock records a digest of what was pulled. The scan then checks, without touching the network, that <code>.memory/shared/</code> still matches the lock (MS813), so shared memory changes only through <code>pull</code>, in a commit someone reviews. Remotes must be <code>https://</code> or ssh; memscan fetches one commit and reads the entries from git objects without checking anything out.</p>
-    <p>To move memory by hand, <code>memscan export</code> writes approved memory as JSON or Markdown, and <code>memscan capture --from</code> reads it back in as proposals. Approval is never carried across: the receiving repository reviews it again.</p>
+    <p>A source you remove from the config is removed from <code>.memory/shared/</code> by the next <code>memscan pull</code>, which says what it took away.</p>
+    <p>To move memory by hand, <code>memscan export</code> writes approved memory as JSON or Markdown, and <code>memscan capture --from</code> reads it back in as proposals. The JSON export keeps each memory’s type, path scope, agents, tags and expiry; Markdown keeps its type and path scope. Approval is never carried across: the receiving repository reviews it again.</p>
 
     <h2 id="memory-ci">Memory in CI</h2>
     <p>The scan checks the store that governs each path it is given, including one above a subdirectory or inside a package, and it reports a <code>.memory</code> that is a symlink. These fail a pull request at the default <code>--fail-on high</code>:</p>
@@ -219,7 +234,7 @@ path = "../platform"        # or a directory on disk</pre>
         <tr><td><a href="/rules/#MS813">MS813</a></td><td>Shared memory does not match its lock, or something is under <code>shared/</code> that <code>pull</code> did not write. That source is not written to agents.</td></tr>
       </tbody>
     </table>
-    <p>Content rules apply to entries too, so a proposal committed with a blocking finding fails as it would anywhere else. <code>memscan diff --base origin/main</code> summarises how a branch changes memory; add <code>--markdown "$GITHUB_STEP_SUMMARY"</code> to put it on the pull request. It reads the base commit from git objects, so the checkout needs history (<code>fetch-depth: 0</code>). The workflow <code>memscan init</code> writes does all of this.</p>
+    <p>Content rules apply to entries too, so a proposal committed with a blocking finding fails as it would anywhere else. <code>memscan diff --base origin/main</code> summarises how a branch changes memory; add <code>--markdown "$GITHUB_STEP_SUMMARY"</code> to put it on the pull request. It reads the base commit from git objects, so the checkout needs history (<code>fetch-depth: 0</code>). The workflow <code>memscan init</code> writes does all of this with a plain <code>pip install</code>. The <a href="#github-action">GitHub Action</a> does the same and also uploads SARIF to code scanning; use one or the other.</p>
 
     <h2 id="team">Team server</h2>
     <p>Review inside each repository stops scaling once there are many of them. memscan Team is a server you run yourself that gives an organisation one inbox for proposals from every repository, person and agent; approval rules that say which reviewers must approve, and how many, per repository or directory; search across all memory in effect; the state of every repository’s scan; Slack and webhook notifications; single sign-on; and an audit log you can export.</p>
@@ -248,24 +263,26 @@ memscan team propose "Use pnpm, not npm."                           # agents: me
     <table>
       <thead><tr><th>Kind</th><th>Files</th></tr></thead>
       <tbody>
-        <tr><td>Instructions</td><td><code>CLAUDE.md</code>, <code>CLAUDE.local.md</code>, <code>AGENTS.md</code>, <code>GEMINI.md</code>, <code>.cursorrules</code>, <code>.windsurfrules</code>, <code>.clinerules</code>, <code>.goosehints</code>, <code>.github/copilot-instructions.md</code>, <code>.github/**/*.instructions.md</code>, <code>*.prompt.md</code>, and Markdown under <code>.claude/</code>, <code>.cursor/</code>, <code>.windsurf/</code>, <code>.roo/</code>, <code>.kiro/</code>, <code>.amazonq/</code>, <code>.continue/</code> and <code>.junie/</code></td></tr>
+        <tr><td>Instructions</td><td><code>CLAUDE.md</code>, <code>CLAUDE.local.md</code>, <code>AGENTS.md</code>, <code>GEMINI.md</code>, <code>.cursorrules</code>, <code>.windsurfrules</code>, <code>.clinerules</code>, <code>.goosehints</code>, <code>AGENT.md</code>, <code>.roorules</code>, <code>.github/copilot-instructions.md</code>, any <code>*.instructions.md</code>, <code>*.prompt.md</code>, <code>*.chatmode.md</code> or <code>*.agent.md</code>, and Markdown under <code>.claude/</code>, <code>.cursor/</code>, <code>.windsurf/</code>, <code>.clinerules/</code>, <code>.roo/</code>, <code>.kiro/</code>, <code>.amazonq/</code>, <code>.continue/</code>, <code>.junie/</code>, <code>.codex/</code>, <code>.gemini/</code> and <code>.devin/</code></td></tr>
         <tr><td>Skills</td><td><code>SKILL.md</code></td></tr>
         <tr><td>Memory</td><td><code>MEMORY.md</code>, <code>memory-bank/</code>, Claude Code auto-memory, Windsurf and Codex memories</td></tr>
-        <tr><td>MCP config</td><td><code>.mcp.json</code>, <code>.cursor/mcp.json</code>, <code>.vscode/mcp.json</code>, <code>claude_desktop_config.json</code>, <code>~/.claude.json</code>, <code>.gemini/settings.json</code>, <code>.codex/config.toml</code>, <code>mcp_config.json</code>, <code>cline_mcp_settings.json</code></td></tr>
+        <tr><td>MCP config</td><td><code>.mcp.json</code>, <code>.cursor/mcp.json</code>, <code>.vscode/mcp.json</code>, <code>claude_desktop_config.json</code>, <code>~/.claude.json</code>, <code>.gemini/settings.json</code>, <code>.codex/config.toml</code>, <code>mcp_config.json</code>, <code>mcp_settings.json</code>, <code>cline_mcp_settings.json</code>; Continue’s and Goose’s YAML configs get the text rules</td></tr>
         <tr><td>Agent settings</td><td><code>.claude/settings.json</code>, <code>.claude/settings.local.json</code></td></tr>
       </tbody>
     </table>
-    <p><code>node_modules</code>, virtual environments, build output and <code>.git</code> are skipped. Add other files with <code>--include 'prompts/*.md'</code> and skip paths with <code>--exclude 'tests/fixtures/*'</code>. Globs use fnmatch rules, where <code>*</code> also matches <code>/</code>.</p>
+    <p>These directories are not walked: <code>.git</code>, <code>.hg</code>, <code>.svn</code>, <code>node_modules</code>, <code>bower_components</code>, virtual environments (<code>.venv</code>, <code>venv</code>, <code>.tox</code>, <code>.nox</code>), caches (<code>__pycache__</code>, <code>.cache</code>, <code>.mypy_cache</code>, <code>.pytest_cache</code>, <code>.ruff_cache</code>), build output (<code>dist</code>, <code>build</code>, <code>target</code>, <code>.next</code>, <code>.nuxt</code>, <code>.turbo</code>), <code>.gradle</code> and <code>.idea</code>. To scan one of them, name it: <code>memscan node_modules/some-package</code>. <code>vendor/</code> is scanned, because committed third-party code can carry an <code>AGENTS.md</code> that agents load. A path that does not exist is an error. Add other files with <code>--include 'prompts/*.md'</code> and skip paths with <code>--exclude 'tests/fixtures/*'</code>. Globs use fnmatch rules, where <code>*</code> also matches <code>/</code>.</p>
 
     <h2 id="init">What init writes</h2>
 <pre>memscan init</pre>
-    <p>This creates the <code>.memory/</code> store, a commented <code>.memscan.toml</code> and a GitHub Actions workflow at <code>.github/workflows/memscan.yml</code> that installs this exact version of memscan, then runs a first scan and tells you what to do next. It never overwrites files unless you pass <code>--force</code>, and skips the workflow with <code>--no-workflow</code>. It doesn't create a baseline: accepting findings should be a decision you make after reviewing them.</p>
+    <p>This creates the <code>.memory/</code> store, a commented <code>.memscan.toml</code> and a GitHub Actions workflow at <code>.github/workflows/memscan.yml</code> that installs this exact version of memscan, then runs a first scan and tells you what to do next. It never overwrites files unless you pass <code>--force</code>, and skips the workflow with <code>--no-workflow</code>. It doesn't create a baseline: accepting findings should be a decision you make after reviewing them. Until you record one with <code>memscan baseline</code>, the scan has nothing to compare with, so it cannot tell you that an MCP server changed what it runs (see <a href="#baseline">Baseline</a>).</p>
+    <p>If <code>pyproject.toml</code> already has a <code>[tool.memscan]</code> table, init keeps it and prints the <code>[tool.memscan.memory]</code> lines to add, rather than writing a second config file that would take over. Run below the top of a git repository, it creates a store for that directory (a package in a monorepo can have its own) but no workflow, because GitHub only runs workflows from the top.</p>
 
     <h2 id="fix">Fix hidden characters</h2>
 <pre>memscan fix --dry-run   # show what would change; exits 1 if anything would
 memscan fix             # remove the characters</pre>
     <p><code>fix</code> deletes exactly the characters the hidden-text rules report: tag characters, bidi overrides outside right-to-left text, zero-width characters, variation-selector payloads and control characters. Emoji sequences, flag emoji, a single emoji presentation selector, joiners in Persian and Indic scripts and marks inside right-to-left text are kept, so legitimate text renders the same.</p>
     <p>Each file keeps its encoding, byte-order mark, line endings and permissions and is rewritten atomically. A file that isn't valid UTF-8 or UTF-16 is skipped rather than risk corrupting it. Other findings, such as prompt injection, need a person to decide, so <code>fix</code> leaves them for you.</p>
+    <p><code>fix</code> does not touch approved memory or the files memscan generates from it: changing an approved entry would leave it without an approval for its new text. It names those files and tells you what to do instead, which is to edit the entry, approve it again and run <code>memscan sync</code>.</p>
 
     <h2 id="mcp">Inspect MCP servers</h2>
     <p>MCP servers publish their tool, prompt and resource descriptions at runtime, and the model reads them as trusted context. A config scan can't see them, so <code>memscan mcp</code> fetches them:</p>
@@ -283,13 +300,13 @@ memscan mcp --home --server github</pre>
     <p>Transports: stdio, streamable HTTP and the older HTTP+SSE. <code>${VAR}</code>, <code>${env:VAR}</code> and <code>${VAR:-default}</code> are expanded from your environment, as MCP clients do. Commit <code>.memscan-tools.json</code> so a changed tool definition shows up in review.</p>
 
     <h2 id="config">Configuration file</h2>
-    <p>Put settings in <code>.memscan.toml</code>, or in a <code>[tool.memscan]</code> table in <code>pyproject.toml</code>, at the repository root:</p>
+    <p>Put settings in <code>.memscan.toml</code>, or in a <code>[tool.memscan]</code> table in <code>pyproject.toml</code>, in the directory you run memscan from, normally the top of the repository:</p>
 <pre>fail-on = "high"            # critical | high | medium | low | never
 min-severity = "low"        # hide findings below this level
 include = ["prompts/*.md"]
 exclude = ["tests/fixtures/*"]
 disable = ["MS304"]         # rules to turn off everywhere
-baseline = ".memscan-baseline.json"
+# baseline = "reviewed/agents.json"   # only for another name: .memscan-baseline.json is found by itself
 
 [severity]
 MS404 = "high"              # change a rule's severity
@@ -300,7 +317,7 @@ budget = 2500               # tokens of always-loaded memory per agent
 expire-after = "180d"       # default lifetime of a new memory
 second-reviewer = true      # the approver must not be the proposer
 block-on = "high"           # refuse proposals with findings at this level</pre>
-    <p>Command-line options override the file, and <code>--include</code>, <code>--exclude</code> and <code>--disable</code> add to it. Use <code>--config FILE</code> to read another file, or <code>--no-config</code> to ignore it. Unknown keys, rule IDs and severities stop the scan with exit code 2, so a typo can’t quietly switch a check off.</p>
+    <p>Command-line options override the file, and <code>--include</code>, <code>--exclude</code> and <code>--disable</code> add to it. Use <code>--config FILE</code> to read another file, <code>--config-ref COMMIT</code> to read the file and the baseline as they are committed at a git commit (in CI, the branch being merged into), or <code>--no-config</code> to use the defaults for everything, the <code>[memory]</code> settings included. A <code>baseline</code> the file names must exist, or the scan stops. Unknown keys, rule IDs and severities stop the scan with exit code 2, so a typo can’t quietly switch a check off.</p>
 
     <h2 id="ignore">Ignoring findings</h2>
     <p>To turn rules off for specific paths, add an <code>[[ignore]]</code> entry. A reason is required, so reviewers can see why:</p>
@@ -311,7 +328,7 @@ reason = "The docs explain these flags"</pre>
     <p>When a config file disables or ignores anything, the report says so in its header and counts what it hid. memscan has no inline ignore comments on purpose: anyone who can write a poisoned memory file could also write the comment that silences it.</p>
 
     <h2 id="baseline">Baseline</h2>
-    <p>A baseline records the reviewed state of your agent files: a hash of each file, each MCP server definition and the findings you have accepted.</p>
+    <p>A baseline records the reviewed state of your agent files: a hash of each file, each MCP server definition and the findings you have accepted. Without one the scan has nothing to compare with, so the four rules below never fire: commit a baseline if you want a changed MCP server to fail the check.</p>
 <pre>memscan baseline        # writes .memscan-baseline.json
 git add .memscan-baseline.json</pre>
     <p>Later scans pick up the baseline automatically and report:</p>
@@ -325,7 +342,7 @@ git add .memscan-baseline.json</pre>
     <h2 id="home">Your home directory</h2>
     <p>Agents also read user-level files, such as Claude Code auto-memory, global MCP servers and editor settings. Scan them with:</p>
 <pre>memscan --home</pre>
-    <p>This reads <code>~/.claude</code>, <code>~/.claude.json</code>, <code>~/.cursor</code>, <code>~/.codex</code>, <code>~/.gemini</code>, <code>~/.codeium/windsurf</code>, <code>~/.kiro</code>, Claude Desktop’s config and VS Code’s MCP config. To see what changes over time, keep a baseline outside any repository:</p>
+    <p>This reads <code>~/.claude</code>, <code>~/.claude.json</code>, <code>~/.cursor</code>, <code>~/.codex</code> (or <code>$CODEX_HOME</code>), <code>~/.gemini</code>, <code>~/.codeium/windsurf</code>, <code>~/.kiro</code>, Claude Desktop’s config and VS Code’s MCP config, including the places <code>memscan capture</code> reads: Claude Code’s auto memory, Gemini CLI’s project notes and Codex’s generated memories. To see what changes over time, keep a baseline outside any repository:</p>
 <pre>memscan baseline --home -o ~/.memscan-home.json
 memscan --home --baseline ~/.memscan-home.json</pre>
 
@@ -346,12 +363,13 @@ jobs:
         with:
           fail-on: high        # default: the config file, else high
           # paths: "."         # space-separated
-          # config: none       # ignore .memscan.toml from the branch under test
+          # config-ref: $&#123;&#123; github.event.pull_request.base.sha &#125;&#125;   # settings from the base branch
+          # sarif-file: memscan.sarif
           # memory: "false"    # skip memory tests and the pull request summary
           # upload-sarif: "false"</pre>
-    <p>The action runs memscan from source with the runner’s Python, annotates findings on the pull request, adds a table to the run summary, uploads SARIF to code scanning and fails if anything reaches <code>fail-on</code>. When the repository has a memory store it also runs <code>memscan test</code> and, on pull requests, adds the <code>memscan diff</code> summary. Its output <code>exit-code</code> is 0, 1 or 2.</p>
+    <p>The action runs memscan from source with the runner’s Python, annotates findings on the pull request, adds a table to the run summary, uploads SARIF to code scanning and fails if anything reaches <code>fail-on</code>. When the repository has a memory store it also runs <code>memscan test</code> and, on pull requests, adds the <code>memscan diff</code> summary. Its output <code>exit-code</code> is 0, 1 or 2, and <code>test-exit-code</code> is the result of <code>memscan test</code>. Other inputs: <code>baseline</code> and <code>config</code> take a file path.</p>
     <p>Code scanning on private repositories needs GitHub Advanced Security. The upload is skipped for pull requests from forks, which can’t write security events; annotations still appear.</p>
-    <p class="callout"><strong>Protect your config, baseline and memory.</strong> In CI, <code>.memscan.toml</code>, <code>.memscan-baseline.json</code> and <code>.memory/</code> come from the branch under test, so a malicious pull request could weaken them in the same change. Add all three to <code>CODEOWNERS</code> with branch protection, or run the action with <code>config: none</code> and a baseline from your default branch.</p>
+    <p class="callout"><strong>Protect your config, baseline and memory.</strong> In CI, <code>.memscan.toml</code>, <code>.memscan-baseline.json</code> and <code>.memory/</code> come from the branch under test, so a malicious pull request could weaken them in the same change. Add all three to <code>CODEOWNERS</code> with branch protection. For the settings and the baseline you can also set <code>config-ref</code> to the pull request’s base commit: the scan then takes both from the branch being merged into, so a change to them in the pull request has no effect until it is merged. (<code>config: none</code> ignores every setting, the <code>[memory]</code> ones included, so it only suits a repository that uses the defaults.)</p>
 
     <h2 id="pre-commit">pre-commit</h2>
 <pre>repos:
@@ -389,7 +407,21 @@ jobs:
       <tbody>
         <tr><td><code>0</code></td><td>No finding at or above <code>--fail-on</code>.</td></tr>
         <tr><td><code>1</code></td><td>At least one finding at or above <code>--fail-on</code>. Findings hidden by <code>--min-severity</code> still count.</td></tr>
-        <tr><td><code>2</code></td><td>A usage, config or baseline error. memscan prints the problem rather than a traceback; set <code>MEMSCAN_DEBUG=1</code> for one.</td></tr>
+        <tr><td><code>2</code></td><td>A usage, config or baseline error, or a path that does not exist. memscan prints the problem rather than a traceback; set <code>MEMSCAN_DEBUG=1</code> for one.</td></tr>
+      </tbody>
+    </table>
+    <p>Every command uses the same three codes. <code>1</code> means the command ran and something needs your attention: <code>capture</code> or <code>add</code> had a proposal blocked, <code>approve</code> skipped one, <code>sync --check</code> found a file out of date, <code>test</code> had an assertion fail, <code>audit --fail-under</code> was not met, or <code>mcp</code> found something or could not inspect a server.</p>
+
+    <h2 id="environment">Environment variables</h2>
+    <table>
+      <tbody>
+        <tr><td><code>MEMSCAN_AUTHOR</code></td><td>Who proposes and approves, as <code>Name &lt;address&gt;</code>. Without it memscan uses your git identity, then your login name. Set it in CI, where there is no git identity.</td></tr>
+        <tr><td><code>NO_COLOR</code>, <code>FORCE_COLOR</code></td><td>Turn colour off, or on when the output is not a terminal.</td></tr>
+        <tr><td><code>VISUAL</code>, <code>EDITOR</code></td><td>The editor <code>memscan review</code> opens for <kbd>e</kbd>.</td></tr>
+        <tr><td><code>CODEX_HOME</code></td><td>Where Codex keeps its files, if not <code>~/.codex</code>.</td></tr>
+        <tr><td><code>SOURCE_DATE_EPOCH</code></td><td>The date to use instead of today, for reproducible output.</td></tr>
+        <tr><td><code>MEMSCAN_DEBUG</code></td><td>Set to <code>1</code> to get a traceback with an error.</td></tr>
+        <tr><td><code>MEMSCAN_TEAM_URL</code>, <code>MEMSCAN_TEAM_TOKEN</code></td><td>The Team server’s address and a token for it, in CI. On your own machine <code>memscan team login</code> saves a sign-in key in <code>~/.config/memscan/</code> (or <code>$XDG_CONFIG_HOME/memscan/</code>), readable by you only.</td></tr>
       </tbody>
     </table>
 
@@ -399,7 +431,7 @@ jobs:
       <li><strong>No hangs.</strong> Every pattern is bounded and runs in linear time. A test feeds each detector pathological input on every build.</li>
       <li><strong>No escapes from the tree.</strong> Symlinks are followed only when they point inside the directory being scanned, so a link to <code>~/.ssh/id_rsa</code> is skipped, not printed. FIFOs, devices and files over 5 MB are skipped.</li>
       <li><strong>Safe output.</strong> Invisible and control characters are escaped, secrets are redacted, nothing in the output can be read as a GitHub workflow command (a leading <code>::</code> and the older <code>##[</code> form are broken up), and the Markdown summary is HTML-escaped.</li>
-      <li><strong>Offline.</strong> The scanner makes no network requests. The only commands that do are <code>memscan pull</code> (the git remotes you configured) and <code>memscan mcp</code> (your MCP servers).</li>
+      <li><strong>Offline.</strong> The scanner makes no network requests, and there is no telemetry or update check. The commands that use the network are <code>memscan pull</code> (the git remotes you configured), <code>memscan mcp</code> (your MCP servers), and the <code>memscan team</code> commands and <code>memscan serve --team</code>, which talk to the Team server your organisation runs. <code>memscan team push</code> sends that server the memory in effect, the proposals waiting, the scan’s findings, the paths of your agent files and how each MCP server is started; memory that holds a detected credential is never sent.</li>
       <li><strong>A closed gate.</strong> Text reaches an agent file only from a valid, approved entry. Proposals are scanned before they are written, the store never follows symlinks, and <code>sync</code> only rewrites files and marked blocks it owns.</li>
     </ul>
 
@@ -412,5 +444,42 @@ jobs:
       <li><code>agents</code> on an entry controls which files it is written to. An agent that reads another agent’s file will still see it there.</li>
       <li>Token counts are estimates (four characters a token). Use them to budget, not to bill.</li>
     </ul>
+
+    <h2 id="sizes">Size limits</h2>
+    <p>The store is plain files in git, and memscan refuses to let them grow without bound. When a limit is reached the command says so and stops; nothing is cut off silently.</p>
+    <table>
+      <tbody>
+        <tr><td>One memory</td><td>4,000 characters of text, in a file of at most 64 KB, with at most 32 paths, tags or agents.</td></tr>
+        <tr><td>Inbox</td><td>500 proposals waiting. An agent in a loop cannot flood review; an agent’s session through the MCP server is capped at 30 proposals.</td></tr>
+        <tr><td>Approved memory</td><td>5,000 entries.</td></tr>
+        <tr><td>Decision log</td><td>8 MB. <code>.memory/.gitattributes</code> marks it <code>merge=union</code>, so two branches that each record a decision merge without a conflict.</td></tr>
+        <tr><td>Scanned files</td><td>5 MB each and 512 MB in one run; larger files are skipped with a warning.</td></tr>
+        <tr><td>One writer</td><td>A command that changes the store holds <code>.memory/.write.lock</code> while it works. A second one waits up to ten seconds, then stops with a message. <code>memscan init</code> tells git to ignore the file.</td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="troubleshooting">Troubleshooting</h2>
+    <table>
+      <thead><tr><th>What you see</th><th>What to do</th></tr></thead>
+      <tbody>
+        <tr><td><code>baseline file not found</code></td><td>The config names a <code>baseline</code> that is not there. Run <code>memscan baseline</code> and commit the file, or remove the line.</td></tr>
+        <tr><td><a href="/rules/#MS804">MS804</a> after editing an agent file</td><td>Generated files are rewritten from the store. Put the change in a memory (<code>memscan add</code>), then run <code>memscan sync</code>. Your own text outside the marked block is yours to edit.</td></tr>
+        <tr><td><a href="/rules/#MS802">MS802</a> after editing an entry</td><td>Edited text has no approval on record. Run <code>memscan approve ID</code> to approve the new text.</td></tr>
+        <tr><td><code>capture</code> finds nothing</td><td>It reads what Claude Code and Gemini CLI saved for this repository on this machine. For Codex add <code>--from codex --include-personal</code>. Cursor and Copilot keep memory in their own services: export it and use <code>--from FILE</code>, or let the agent propose through the <a href="#serve">MCP server</a>.</td></tr>
+        <tr><td><code>another memscan command is changing this memory store</code></td><td>Two commands tried to write at once. Run it again in a moment. If nothing else is running, a command was killed part-way: delete <code>.memory/.write.lock</code>.</td></tr>
+        <tr><td>Approving says the text is already approved</td><td>Another entry holds the same text. Reject the proposal, or retire the other entry first if this one should replace it.</td></tr>
+        <tr><td>Your own approval is refused</td><td><code>second-reviewer = true</code> is set, so someone other than the proposer has to approve.</td></tr>
+        <tr><td>An agent does not seem to know a memory</td><td>Check what it is told with <code>memscan context --agent NAME --path FILE</code>, and that <code>memscan sync --check</code> passes. With the default <code>agents</code>, Claude Code needs a <code>CLAUDE.md</code> in the repository or a version that reads <code>AGENTS.md</code>.</td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="remove">Upgrade and remove</h2>
+<pre>pipx upgrade memscan-cli       # or: uv tool upgrade memscan-cli</pre>
+    <p>Rule IDs keep their meaning within a major version, and the store’s files stay readable across upgrades. The workflow <code>memscan init</code> wrote pins the version it was created with; change that line when you upgrade, so CI and your machine agree.</p>
+    <p>To stop using memscan in a repository, first take back what it wrote, then delete its own files:</p>
+<pre># in .memscan.toml, under [memory]:   agents = []
+memscan sync                   # removes every file and marked block memscan wrote
+git rm -r .memory .memscan.toml .github/workflows/memscan.yml</pre>
+    <p>Nothing else is left behind: memscan keeps no state outside the repository except the Team sign-in key, which <code>memscan team logout</code> removes.</p>
   </article>
 </div>

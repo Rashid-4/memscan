@@ -1,0 +1,17 @@
+<div class="wrap doc">
+  <div class="doc-side">
+    <button class="doc-toggle" type="button" aria-expanded="false" aria-controls="doc-nav" data-doc-toggle>Commands<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6.5 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <nav class="doc-nav" id="doc-nav" aria-label="Commands" data-doc-nav>
+{{command_nav}}
+      <p>See also</p>
+      <a href="/docs/#exit-codes">Exit codes</a>
+      <a href="/docs/#environment">Environment variables</a>
+      <a href="/docs/#config">Configuration file</a>
+    </nav>
+  </div>
+  <article class="prose">
+    <h1>Commands</h1>
+    <p class="lead">Every command and option in memscan {{version}}, generated from the program itself. With no command, <code>memscan</code> scans the current directory, and <code>-h</code> after any command prints the same text in your terminal. Exit codes are <a href="/docs/#exit-codes">the same for every command</a>.</p>
+{{commands}}
+  </article>
+</div>

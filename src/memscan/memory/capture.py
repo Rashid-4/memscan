@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .entry import MAX_BODY, TYPES
+from .entry import MAX_BODY, MAX_LIST_ITEMS, TYPE_TITLES, TYPES
 from .store import StoreError
 
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
@@ -44,6 +44,12 @@ class Candidate:
     personal: bool = False  # about the person, not the project: not shared with a team by default
     external_id: str = ""
     created: str = ""
+    # What a memscan export says about a memory beyond its text. Carried over, so that moving memory to
+    # another repository does not quietly turn a memory for one directory into one for everything.
+    paths: tuple[str, ...] = ()
+    agents: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    expires: str = ""
 
 
 def _read(path: Path, limit: int) -> str:
@@ -160,6 +166,59 @@ def split_markdown(text: str, *, bullets_only: bool = False) -> list[str]:
     return out
 
 
+EXPORT_FORMAT = "memscan-memory"
+_EXPORT_NOTE = "> Exported by memscan"
+_ONLY_FOR = re.compile(r"Only for[ \t]{1,8}(`[^`\n]{1,200}`(?:,[ \t]{0,8}`[^`\n]{1,200}`){0,31})\Z")
+_TYPE_BY_TITLE = {title.casefold(): kind for kind, title in TYPE_TITLES.items()}
+
+
+def export_markdown(text: str, when: str) -> str:
+    """`memscan export --format markdown`: the memory as Markdown, with a line under the title that says
+    what this format leaves out. The same line tells capture that the headings mean something."""
+    title, _, rest = text.partition("\n")
+    note = (
+        f"{_EXPORT_NOTE} on {when}. This Markdown carries each memory's text, type and path scope. Which agents "
+        "a memory is for, its tags and its expiry date are not in it: use `memscan export --format json` to "
+        "keep them."
+    )
+    return f"{title}\n\n{note}\n{rest}"
+
+
+def _from_export_markdown(text: str, source: str, origin: str) -> list[Candidate]:
+    """Candidates from memscan's own Markdown export. Its headings say what kind each memory is and which
+    paths it is for ("## Conventions", "## Only for `apps/web/**`"), so both come back with the text. Memory
+    text is always a bullet there, indented under it, so a line that starts with '#' is a heading."""
+    out: list[Candidate] = []
+    kind = "note"
+    scope: tuple[str, ...] = ()
+    section: list[str] = []
+
+    def flush() -> None:
+        out.extend(
+            Candidate(t, kind, source, origin, paths=scope)
+            for t in split_markdown("\n".join(section), bullets_only=True)
+        )
+        section.clear()
+
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if not line.startswith("#"):
+            section.append(line)
+            continue
+        flush()
+        level = len(line) - len(line.lstrip("#"))
+        heading = line[level:].strip()
+        only_for = _ONLY_FOR.match(heading)
+        if only_for:
+            scope = tuple(g.strip().strip("`") for g in only_for.group(1).split(","))[:MAX_LIST_ITEMS]
+            kind = "note"
+        elif heading.casefold() in _TYPE_BY_TITLE:
+            kind = _TYPE_BY_TITLE[heading.casefold()]
+            if level <= 2:
+                scope = ()  # a kind directly under the title: memory for the whole repository
+    flush()
+    return out
+
+
 def from_markdown(
     path: Path, source: str = "markdown", *, bullets_only: bool = False, personal: bool = False
 ) -> list[Candidate]:
@@ -169,6 +228,10 @@ def from_markdown(
     for file in files:
         meta, body = _front_matter(_read(file, MAX_MD_BYTES))
         origin = file.name
+        if not meta and any(line.startswith(_EXPORT_NOTE) for line in body.split("\n", 12)[:12]):
+            kept = "\n".join(line for line in body.split("\n") if not line.startswith(_EXPORT_NOTE))
+            out += _from_export_markdown(kept, source, origin)
+            continue
         kind = _CLAUDE_TYPES.get(meta.get("type", "").lower(), "note")
         about_me = personal or meta.get("type", "").lower() == "user"
         body = body.strip()
@@ -304,6 +367,25 @@ def _from_record(obj: Any, source: str, origin: str) -> list[Candidate]:
     return [Candidate(text, kind, source, origin, external_id=_first(obj, _ID_KEYS)[:80], created=created)]
 
 
+def _strings(value: Any) -> tuple[str, ...]:
+    """A list of strings from an export, or nothing if it is anything else."""
+    if not isinstance(value, list):
+        return ()
+    return tuple(v for v in value[: MAX_LIST_ITEMS + 1] if isinstance(v, str) and v.strip())
+
+
+def _from_export_record(obj: Any, source: str, origin: str) -> list[Candidate]:
+    """One memory of a memscan JSON export: as any record, plus its scope, agents, tags and expiry. They
+    are only read here; propose() checks every one of them like anything typed on the command line."""
+    found = _from_record(obj, source, origin)
+    if len(found) == 1 and isinstance(obj, dict):
+        c = found[0]
+        c.paths, c.agents, c.tags = _strings(obj.get("paths")), _strings(obj.get("agents")), _strings(obj.get("tags"))
+        expires = obj.get("expires")
+        c.expires = expires.strip() if isinstance(expires, str) else ""
+    return found
+
+
 def from_json(path: Path, source: str = "") -> list[Candidate]:
     """Candidates from a JSON or JSON Lines export: a list of records, or an object holding one under
     'results' (what Mem0's list call returns), 'items', 'edges' or 'episodes' (Zep), 'memories' (memscan's
@@ -334,9 +416,11 @@ def from_json(path: Path, source: str = "") -> list[Candidate]:
             records = [data]
     elif isinstance(data, list):
         records = data
+    # memscan's own export says so, and its records carry more than text.
+    read = _from_export_record if isinstance(data, dict) and data.get("format") == EXPORT_FORMAT else _from_record
     out: list[Candidate] = []
     for rec in records[:MAX_CANDIDATES]:
-        out += _from_record(rec, source or "export", origin)
+        out += read(rec, source or "export", origin)
     return out[:MAX_CANDIDATES]
 
 

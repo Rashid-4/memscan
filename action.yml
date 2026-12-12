@@ -15,7 +15,10 @@ inputs:
     description: Baseline file to compare against. Empty means the config file's baseline, or .memscan-baseline.json if it exists
     default: ""
   config:
-    description: Config file path. Empty means .memscan.toml or [tool.memscan] in pyproject.toml; 'none' ignores config files
+    description: Config file path. Empty means .memscan.toml or [tool.memscan] in pyproject.toml; 'none' ignores every setting, the [memory] ones included
+    default: ""
+  config-ref:
+    description: Read the config file and the baseline from this git commit instead of the checked-out branch, for example the pull request's base commit. The checkout must contain it (fetch-depth 0). Not together with 'config'
     default: ""
   memory:
     description: When the repository has a memory store (.memory/), run 'memscan test' and add the memory summary to pull requests
@@ -47,6 +50,7 @@ runs:
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_BASELINE: ${{ inputs.baseline }}
         INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_CONFIG_REF: ${{ inputs.config-ref }}
         INPUT_SARIF: ${{ inputs.sarif-file }}
       run: |
         PY="$(command -v python3 || command -v python || true)"
@@ -58,6 +62,7 @@ runs:
         if [ -n "$INPUT_FAIL_ON" ]; then args+=(--fail-on "$INPUT_FAIL_ON"); fi
         if [ -n "$INPUT_BASELINE" ]; then args+=(--baseline "$INPUT_BASELINE"); fi
         if [ "$INPUT_CONFIG" = "none" ]; then args+=(--no-config); elif [ -n "$INPUT_CONFIG" ]; then args+=(--config "$INPUT_CONFIG"); fi
+        if [ -n "$INPUT_CONFIG_REF" ]; then args+=(--config-ref "$INPUT_CONFIG_REF"); fi
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then args+=(--markdown "$GITHUB_STEP_SUMMARY"); fi
         read -r -a paths <<< "$INPUT_PATHS"
         # -P: never import modules from the checked-out (possibly hostile) working directory.

@@ -9,6 +9,8 @@ memscan-team --config team.toml user add ada@example.com --role admin
 memscan-team --config team.toml serve                # behind a TLS-terminating proxy
 ```
 
+Then open `base_url` in a browser and sign in with the key `user add` printed. `memscan-team --help` lists the rest: people, keys and repositories can all be managed from the command line, and every command needs `--config`.
+
 Or with Docker, from the repository root: `docker build -f team/Dockerfile -t memscan-team .`
 
 To run it from a checkout without installing: `PYTHONPATH=src:team python3 -m memscan_team --config team.toml serve`.
@@ -21,7 +23,7 @@ Everything else is in [docs/team.md](../docs/team.md): connecting repositories, 
 | --- | --- |
 | `memscan_team/core.py` | People, keys, repositories, snapshots, proposals, approval rules, the audit log |
 | `memscan_team/server.py` | HTTP routing, who may call what, sessions, CSRF, single sign-on callback |
-| `memscan_team/db.py` | The SQLite schema and a single locked connection |
+| `memscan_team/db.py` | The SQLite schema, upgrades from older schemas, and a single locked connection |
 | `memscan_team/oidc.py`, `net.py`, `notify.py`, `ratelimit.py` | Single sign-on, outbound requests, notifications, rate limits |
 | `memscan_team/assets/` | The web app: plain HTML, CSS and JavaScript, no build step |
 | `tools/sync_console_css.py` | Writes the local console's stylesheet from this app's shared sections, so the two apps stay one family. Run it after changing `assets/app.css`; `tests/test_app_styles.py` fails if they drift |

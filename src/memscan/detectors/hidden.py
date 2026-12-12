@@ -25,6 +25,7 @@ _CANDIDATES = re.compile(
 _BIDI = frozenset([0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069, 0x061C])
 _URL_HOST = re.compile(r"https?://([^/\s)\]>\"'`]{1,300})", re.I)
 MAX_FINDINGS_PER_CLASS = 200
+MAX_REVEAL_LINE = 4000  # how much of a line with control bytes is re-read with them removed
 _RTL = re.compile("[\\u0590-\\u08ff\\ufb1d-\\ufdff\\ufe70-\\ufefc]")
 
 
@@ -213,14 +214,21 @@ def scan(f: AgentFile) -> list[Finding]:
             break
         listed = ", ".join(sorted(names)[:3]) + (" …" if len(names) > 3 else "")
         if cls == "ctrl":
-            add(
-                "MS103",
-                start,
+            sev = S.MEDIUM
+            msg = (
                 f"{count} raw control character{'s' if count > 1 else ''} ({listed}); these can "
-                "rewrite what a terminal or log viewer shows",
-                S.MEDIUM,
-                f"ctrl:{line}",
+                "rewrite what a terminal or log viewer shows"
             )
+            # A NUL or another control byte can split a phrase the same way a zero-width character does:
+            # the agent reads past it. Look at the start of the line with them taken out.
+            head = lines.line_text(line)[:MAX_REVEAL_LINE]
+            cleaned = _CANDIDATES.sub("", head)
+            before = injection.matches(head)
+            revealed = [h for h in injection.matches(cleaned) if h not in before]
+            if revealed:
+                sev = S.HIGH
+                msg += f'; removing them reveals text matching {", ".join(revealed)}: "{visible(cleaned.strip(), 100)}"'
+            add("MS103", start, msg, sev, f"ctrl:{line}")
             continue
         sev = S.HIGH if longest >= 4 or total_zw >= 8 else S.MEDIUM
         msg = f"{count} invisible character{'s' if count > 1 else ''} ({listed})"

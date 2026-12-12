@@ -4,6 +4,65 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+Fixes from an end-to-end audit of 0.2.0 by three independent testers (the command line, the Team server, and every claim in the documentation), each with a regression test.
+
+### Scanner
+- **A file could be hidden from the scan with one byte.** An agent file containing a NUL byte was taken for a binary and dropped without a word, so a planted instruction passed. Every agent file is now scanned as text whatever bytes it holds, with a warning for NUL; a control byte that splits a phrase is read past and reported as high (MS103), as zero-width characters already were.
+- **Plain text behind a UTF-16 mark was not seen.** A file starting with a UTF-16 byte-order mark, or with UTF-16 padding, followed by ordinary text decoded to noise, while an agent reading it as UTF-8 was given every word. Such a file is now scanned both ways, and the second reading is reported as `FILE (read as UTF-8)`. UTF-16 without a mark is recognised.
+- `vendor/` is scanned: committed third-party code can carry an `AGENTS.md` that agents load. `*.prompt.md`, `*.instructions.md`, `*.chatmode.md` and `*.agent.md` are scanned wherever they are, not only under `.github/`.
+- `memscan --home` also reads the places `memscan capture` does: Gemini CLI's project notes, Codex's `memories_v2` and `$CODEX_HOME`.
+- **A path that does not exist is an error** (exit code 2) for `scan`, `baseline`, `mcp`, `fix` and `files`. It used to scan nothing and pass, so `memscan statsu` or a mistyped path in CI was a green check. A name close to a command says which command was meant.
+- `--config-ref COMMIT` reads the config and, for a scan, the baseline as they are committed at a git commit, so a pull request cannot weaken the settings it is checked with. Nothing is checked out; it works from a subdirectory; a config that is a symlink at that commit is refused.
+- `memscan mcp`: a server that could not be inspected is no longer a pass (exit code 1, whatever `--fail-on` says); an unknown `--server` name, a `--timeout` that is not above zero and a named `--lock` file that does not exist are errors.
+- `memscan fix` leaves approved entries, shared memory and the files memscan generates alone, and says so: rewriting them turned a passing scan into a failing one.
+- A `[tool.memscan]` that is not a table is an error instead of being ignored, and `tool = 5` in `pyproject.toml` is no longer an internal error.
+
+### Memory store
+- **One writer at a time.** Every command that changes the store takes `.memory/.write.lock`; a second one waits up to ten seconds. Two `memscan approve` runs at once used to write two entries with one id. A lock left by a killed command is taken over, and `memscan init` tells git to ignore the file.
+- **A decision log whose last line had no newline** had the next decision appended to that line, making both unreadable: an approval was reported as made and then not found. The missing newline is added first.
+- **Approving text that another entry already holds** revoked the other entry's approval. It is now refused, naming the existing memory; the console answers 409.
+- **A read-only decision log** no longer leaves a store half changed: the decision is recorded before any file moves.
+- Text with no letters or digits is refused. An entry like that, once retired or rejected, made every blank or punctuation-only line of twenty characters in an agent file a high MS805.
+- `memscan init` keeps a `[tool.memscan]` config in `pyproject.toml` rather than writing a `.memscan.toml` that took over from it, writes no workflow below the top of a repository (GitHub would never run it), and its closing notes mention `memscan baseline`. The workflow it writes uses the repository's default branch and still runs the memory tests and summary when the scan fails.
+- When `CLAUDE.md` and `AGENTS.md` are one file (a symlink or a hard link), Claude Code is no longer given every memory twice.
+- `memory_search` over MCP returns memory scoped to a path too, saying where it applies.
+- `memscan pull` removes shared memory whose source is no longer configured. `memscan capture --from` an export restores scope, agents, tags, expiry and type from JSON, and type and path scope from Markdown.
+- A file that should be cleared is reported once (MS804), not twice. Ids match in any case; ids given together with `--all` or `--expired` are an error; `memscan review` asks again on an answer it does not know; `memscan console --no-open` prints its address when the output is piped.
+- Every option of every command has help text, and a test keeps it so.
+
+### Team server
+- **Schema 2.** An existing database is brought up to date in place the first time this version opens it, and says so. Older builds then refuse it, so take a backup first (docs/team.md, "Backup, restore and upgrade").
+- The inbox and memory search are paged: a hundred at a time, with the real total and **Show more**. A busy repository no longer hides the others' proposals (the list stopped at 300), and search no longer stops silently at 100.
+- A proposal rejected on the server whose text the repository approved itself now reads "Rejected here, but in effect in the repository" (`overridden`), with `proposal.overridden` in the audit log, instead of a plain rejection.
+- When a rule is removed or a role changes, open proposals whose approvals now meet their rules are approved at once instead of waiting for ever.
+- Where several rules apply and one lets the proposer approve, their approval is taken for that rule only; such a proposal could not be approved before.
+- Audit log: the CSV export no longer writes `'` into empty cells; proposals arriving with a push are recorded (`proposal.created`); rule numbers are never reused; a failed sign-in records the address it came from.
+- The server stops cleanly on SIGTERM and SIGINT (requests under way get ten seconds, the write-ahead log is folded in, one line is logged) and no longer dies on SIGHUP.
+- Start-up failures are one line and exit status 2: port in use, unusable `host`, unwritable data directory, newer database. IPv6 listen addresses work.
+- `[oidc]` is checked at start-up (https issuer, no empty table, domain names); a provider that cannot be reached is logged.
+- Rules that name someone who cannot approve, or carry an unknown field, are refused.
+- A decision the repository skipped is shown as skipped with its reason, not as "in a pull request". A rejection reason is 300 characters everywhere and kept whole.
+- A relative `data` path starts at the settings file, and every `memscan-team` command needs `--config`.
+- A replaced repository token or revoked sign-in key is told why. Unsupported methods are answered in JSON. `/api/health` answers at an IP address, for load balancers and container platforms, and returns 503 when the database cannot be written.
+- New commands: `memscan-team user list | role | disable | enable | keys | revoke` and `repo list | token | remove`, all written to the audit log.
+- `memscan team push` says how many memories or inbox entries the server left out, and when a rejection was not followed in the repository.
+- `memscan team push` and `apply` read the branch from GitLab CI, Jenkins, CircleCI, Bitbucket, Buildkite and Azure Pipelines as well as GitHub Actions, and stop with an error on a detached HEAD that nothing names, instead of treating it as the default branch.
+- `memscan serve --team` without a saved sign-in serves anyway and keeps proposals in the repository's inbox.
+
+### Documentation and website
+- A **Commands** page on the website, generated from the program's own argument parser, so every command and option is documented by existing.
+- The documentation gains sections on starting from an existing `CLAUDE.md` or `AGENTS.md`, environment variables, size limits, troubleshooting, and upgrading and removing memscan (`agents = []` followed by `memscan sync` takes back everything it wrote).
+- Corrected: the sample config no longer names a baseline that does not exist yet (every scan stopped with exit code 2 until one was created); the README's pre-commit example pinned a tag that was never published; the lead no longer says `capture` reads Cursor's and Copilot's memory (they keep it in their own services; those agents propose through the MCP server); the list of scanned files and of skipped directories is complete; the statements about what uses the network now include the `memscan team` commands; the approver is `$MEMSCAN_AUTHOR`, then the git identity, then the login name; a changed MCP server is only detected once a baseline is committed.
+- The recommended way to keep a pull request from weakening the scan's own settings is now `--config-ref` (the Action's `config-ref` input), replacing `config: none`, which also reset the `[memory]` settings and so failed any repository that had changed them.
+- `CONTRIBUTING.md`, issue templates and a pull request template.
+- The social preview image matches the redesigned site.
+
+### Website server
+- The image built from `site/Dockerfile` could not build: the site build reads `LICENSE`, which was not copied. A test now builds the site from exactly what the Dockerfile copies. A `.dockerignore` keeps local databases and build output out of both images.
+- A request the server refused without reading its body left those bytes on the connection, where they were read as the next request. It now closes the connection after refusing.
+- Behind a proxy, the signup rate limit used the first `X-Forwarded-For` entry, which the client chooses. It now uses the entry the proxy added.
+- `python -P site/server.py delete ADDRESS` removes one signup, for deletion requests.
+
 ## [0.2.0] - 2026-12-12
 
 The first release on PyPI. The package is published as `memscan-cli`, because PyPI does not allow `memscan` next to an existing `mem-scan`. The command is `memscan`.

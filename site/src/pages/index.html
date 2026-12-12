@@ -2,7 +2,7 @@
   <div class="wrap">
     <h1 class="hero-title"><span class="w"><span>Review</span></span> <span class="w"><span>what</span></span> <span class="w"><span>your</span></span> <span class="w"><span>coding</span></span> <span class="w"><span>agents</span></span> <span class="w"><span>remember.</span></span> <span class="hero-ink" data-hero-ink><span class="hero-ink-text">And what someone planted.</span></span></h1>
     <div class="hero-row">
-      <p class="lead">memscan collects what Claude Code, Cursor, Codex and Copilot learn into an inbox in your repository. You approve it like a pull request, memscan writes it to every agent’s own files, and CI fails if anything goes around you.</p>
+      <p class="lead">memscan puts what your coding agents learn into an inbox in your repository. You approve it like a pull request, memscan writes it into the files Claude Code, Cursor, Codex and Copilot each read, and CI fails if anything goes around you.</p>
       <div class="hero-actions">
         <div class="install">
           <code id="install-cmd">pipx install memscan-cli</code>
@@ -260,13 +260,13 @@
         <figure class="terminal" aria-label="Output of memscan mcp against a poisoned demo server">
           <div class="chrome"><i></i><i></i><i></i><code class="chrome-title">memscan mcp --yes</code></div>
           <div class="terminal-body">{{mcp_terminal}}</div>
-          <figcaption>Real output from <code>examples/poisoned_mcp_server.py</code>.</figcaption>
+          <figcaption>Real output: <code>examples/poisoned_mcp_server.py</code>, inspected next to a clean <code>mail</code> server.</figcaption>
         </figure>
       </article>
       <article class="tile" id="ci">
         <div class="tile-copy">
           <h3>One job in CI covers all of it</h3>
-          <p>The GitHub Action scans agent files, checks the memory store, runs your memory tests and annotates the pull request. When an MCP server keeps its name but changes what it runs, the check fails until someone approves the new definition.</p>
+          <p>The GitHub Action scans agent files, checks the memory store, runs your memory tests and annotates the pull request. With a baseline committed, an MCP server that keeps its name but changes what it runs fails the check until someone approves the new definition.</p>
         </div>
         <div class="ci-code">
           <p class="code-title"><code>.github/workflows/<wbr>memscan.yml</code><button class="copy copy-inline" type="button" data-copy-from="workflow"><span data-copy-label>Copy</span></button></p>
@@ -322,7 +322,7 @@
       <li><h3>Gemini CLI</h3><p>Writes <code>GEMINI.md</code>, nested per directory</p><p class="scans">Scans <code>GEMINI.md</code> <code>.gemini/settings.json</code></p></li>
       <li><h3>Windsurf</h3><p>Writes <code>AGENTS.md</code> or <code>.windsurf/rules</code>, <code>.devin/rules</code> if the repository has a <code>.devin</code> directory</p><p class="scans">Scans <code>.windsurfrules</code> <code>.windsurf/rules</code> <code>mcp_config.json</code> <code>memories</code></p></li>
       <li><h3>Cline and Roo Code</h3><p>Writes <code>AGENTS.md</code> or <code>.clinerules/memscan-*.md</code></p><p class="scans">Scans <code>.clinerules</code> <code>.roo/rules</code> <code>memory-bank/</code> <code>cline_mcp_settings.json</code></p></li>
-      <li><h3>Kiro, Amazon Q, Continue, Junie, Goose</h3><p>Writes <code>AGENTS.md</code> or <code>.kiro/steering/memscan-*.md</code></p><p class="scans">Scans <code>.kiro/steering</code> <code>.amazonq/rules</code> <code>.continue/rules</code> <code>.junie/guidelines.md</code> <code>.goosehints</code></p></li>
+      <li><h3>Kiro, Amazon Q, Continue, Junie, Goose</h3><p>Writes <code>AGENTS.md</code>, and <code>.kiro/steering/memscan-*.md</code> for Kiro; the others are scanned</p><p class="scans">Scans <code>.kiro/steering</code> <code>.amazonq/rules</code> <code>.continue/rules</code> <code>.junie/guidelines.md</code> <code>.goosehints</code></p></li>
       <li><h3>Claude Desktop</h3><p>Not a coding agent, so nothing is written</p><p class="scans">Scans <code>claude_desktop_config.json</code></p></li>
     </ul>
     <p class="matrix-foot">Every file memscan reads, by kind, is listed in the documentation. <a class="more" href="/docs/#scanned">What gets scanned</a></p>
@@ -552,7 +552,7 @@
       </details>
       <details>
         <summary>Does memscan send my code anywhere?</summary>
-        <p>No. Everything reads and writes local files. The console listens on your machine only. <code>memscan pull</code> fetches the repositories you name, and <code>memscan mcp</code> talks to the servers you configured. The playground on this page runs in your browser.</p>
+        <p>No. Everything reads and writes local files, and there is no telemetry. The console listens on your machine only. <code>memscan pull</code> fetches the repositories you name, and <code>memscan mcp</code> talks to the servers you configured. If you connect a repository to a Team server, the <code>memscan team</code> commands send it the memory and scan results it shows; that server is one your organisation runs. The playground on this page runs in your browser.</p>
       </details>
       <details>
         <summary>Can an attacker get past the scanner?</summary>
@@ -560,7 +560,7 @@
       </details>
       <details>
         <summary>Who counts as the approver?</summary>
-        <p>The git identity of whoever runs <code>memscan approve</code>, recorded in the entry and the decision log. The scan catches an entry with no approval on record, and one edited after approval. Someone who can edit both the entry and the log could still forge one, so the control that matters is who may merge changes to <code>.memory/</code>: protect it with <code>CODEOWNERS</code>. Set <code>second-reviewer</code> to require that the approver is not the proposer.</p>
+        <p>Whoever runs <code>memscan approve</code>: their git identity, or <code>MEMSCAN_AUTHOR</code> when it is set, recorded in the entry and the decision log. The scan catches an entry with no approval on record, and one edited after approval. Someone who can edit both the entry and the log could still forge one, so the control that matters is who may merge changes to <code>.memory/</code>: protect it with <code>CODEOWNERS</code>. Set <code>second-reviewer</code> to require that the approver is not the proposer.</p>
       </details>
       <details>
         <summary>Does it run my MCP servers?</summary>

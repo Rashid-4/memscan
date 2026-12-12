@@ -14,7 +14,7 @@ from ..discovery import display_path
 from ..models import AgentFile, Finding, Severity
 from ..textutil import line_index, snippet, visible
 from . import health, render, sources
-from .entry import Entry, fingerprint, inline, parse_date, today
+from .entry import EMPTY_FINGERPRINT, Entry, fingerprint, has_words, inline, parse_date, today
 from .store import DECISIONS, ENTRIES, SHARED, STORE_DIR, Store, StoreError, same_person
 
 INBOX_MAX_AGE_DAYS = 30
@@ -212,10 +212,13 @@ def _leaked(store: Store, files: list[AgentFile], outputs: list[render.Output]) 
     wanted: dict[str, str] = {}
     for e in store.inbox:
         first = next((line.strip() for line in e.body.splitlines() if line.strip()), "")
-        if len(first) >= MIN_LINE:
+        if len(first) >= MIN_LINE and has_words(first):
             wanted[fingerprint(first)] = f"is waiting for review as {inline(e.id, 80)}"
     for fp, rec in store.dismissed.items():
         wanted.setdefault(fp, f"was {rec['decision']} on {rec['at'][:10]}")
+    # Text with nothing in it identifies no memory. Its fingerprint is that of every blank line and every
+    # line of dots, so it is never looked for, whatever an old decision log says.
+    wanted.pop(EMPTY_FINGERPRINT, None)
     if not wanted:
         return []
     store_prefix = display_path(store.dir) + "/"
@@ -227,8 +230,8 @@ def _leaked(store: Store, files: list[AgentFile], outputs: list[render.Output]) 
         lines = line_index(f.text)
         for n in range(1, lines.count + 1):
             raw = lines.line_text(n)
-            if len(raw) < MIN_LINE or len(raw) > 4000:
-                continue
+            if len(raw) < MIN_LINE or len(raw) > 4000 or not any(c.isalnum() for c in raw):
+                continue  # too short or too long to be one memory, or a line of spaces and punctuation
             why = wanted.get(fingerprint(raw))
             if why is None:
                 continue

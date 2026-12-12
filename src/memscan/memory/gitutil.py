@@ -151,6 +151,51 @@ def file_at(cwd: Path, commit: str, path: str, limit: int) -> bytes | None:
     return None
 
 
+def top_level(cwd: Path) -> Path:
+    """The top directory of the git work tree that cwd is in."""
+    out = run(["rev-parse", "--show-toplevel"], cwd).decode("utf-8", "replace").strip()
+    if not out:
+        raise GitError("this is not inside a git work tree")
+    return Path(out)
+
+
+def kind_at(cwd: Path, commit: str, path: str) -> tuple[str, int] | None:
+    """(mode, size) of the blob at a path in a commit, or None if the commit has no file there. The mode
+    tells a regular file ('100644', '100755') from a symlink ('120000'), whose blob is only its target."""
+    if not is_sha(commit):
+        raise GitError("internal error: kind_at needs a resolved commit")
+    listing = run(["ls-tree", "-l", "-z", commit, "--", path], cwd)
+    for record in listing.decode("utf-8", "replace").split("\0"):
+        meta, tab, name = record.partition("\t")
+        fields = meta.split()
+        if tab and name == path and len(fields) == 4 and fields[1] == "blob" and fields[3].isdigit():
+            return fields[0], int(fields[3])
+    return None
+
+
+_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z")
+
+
+def default_branch(root: Path) -> str:
+    """The repository's default branch: where origin's HEAD points, else the branch being built or checked
+    out (also one with no commit yet), else main. `memscan team init` works it out the same way. Only a
+    plain branch name is returned, because it is written into a workflow file."""
+    found = ""
+    try:
+        ref = run(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], root)
+        found = ref.decode("utf-8", "replace").strip().removeprefix("origin/")
+    except GitError:
+        found = os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME", "")
+    for args in (["rev-parse", "--abbrev-ref", "HEAD"], ["symbolic-ref", "--quiet", "--short", "HEAD"]):
+        if found and found != "HEAD":
+            break
+        try:
+            found = run(args, root).decode("utf-8", "replace").strip()
+        except GitError:
+            found = ""
+    return found if _BRANCH.match(found) and ".." not in found and found != "HEAD" else "main"
+
+
 def clone_bare(url: str, ref: str, dest: Path) -> str:
     """Fetch one commit of a remote into dest without checking anything out. Returns the commit id."""
     if not valid_url(url):

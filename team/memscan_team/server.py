@@ -22,6 +22,7 @@ import http.server
 import ipaddress
 import json
 import re
+import signal
 import socket
 import sys
 import threading
@@ -37,8 +38,8 @@ from urllib.parse import parse_qsl, urlsplit
 from memscan.memory.entry import inline
 
 from . import __version__
-from .core import SESSION_SECONDS, Actor, Team, TeamError
-from .oidc import Oidc, OidcError, StaleSignIn
+from .core import MAX_PAGE, PAGE, SESSION_SECONDS, Actor, Team, TeamError
+from .oidc import Oidc, OidcError, ProviderError, StaleSignIn
 from .ratelimit import RateLimiter
 
 MAX_BODY = 64 * 1024
@@ -48,6 +49,16 @@ MAX_DISCARD = 1024 * 1024
 MAX_CONTAINERS = 400_000  # objects and lists in one request body, counted before it is parsed
 MAX_CONNECTIONS = 256
 REQUEST_SECONDS = 60  # one request from its first byte to its answer, and how long an idle connection is kept
+SHUTDOWN_SECONDS = 10.0  # how long requests under way are given to finish when the server is told to stop
+# What http.server would otherwise answer with a page of its own. Its wording quotes the request; these do not.
+_REFUSALS = {
+    400: "the request was not understood",
+    414: "the request line is too long",
+    431: "the request's headers are too large",
+    501: "that method is not supported here",
+    505: "that version of HTTP is not supported",
+}
+_STATUSES = ("open", "decided", "all", "approved", "rejected", "applied", "merged", "withdrawn", "overridden")
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
@@ -62,6 +73,46 @@ CSP = (
 )
 _PAGE = '<!doctype html><meta charset="utf-8">{extra}<title>{title}</title><p>{text} <a href="/">Continue</a>'
 _SLUG = r"(?P<slug>[A-Za-z0-9][A-Za-z0-9._-]{0,99}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,99}){0,3})"
+
+
+def names_an_address(host: str) -> bool:
+    """True if a Host header is an IP address, with or without a port, and not a name.
+
+    A load balancer or a container platform checks health at the address it routes to. A name is another
+    matter: a page that rebinds its own name to this server would send that name."""
+    literal, port = host, ""
+    if host.startswith("["):
+        literal, closed, rest = host[1:].partition("]")
+        if not closed or (rest and not rest.startswith(":")):
+            return False
+        port = rest[1:] if rest else ""
+    elif host.count(":") == 1:
+        literal, _, port = host.partition(":")
+    elif ":" in host:
+        return False
+    if len(host) > 64 or (port and not (port.isascii() and port.isdigit())):
+        return False
+    try:
+        ipaddress.ip_address(literal)
+    except ValueError:
+        return False
+    return True
+
+
+def _refused_token(raw: str) -> str:
+    """Why a bearer token was not accepted, for whoever has to fix it. It goes by what was sent, never by
+    what the server knows, so it tells a stranger nothing about which tokens exist."""
+    if raw.startswith("mst_r_"):
+        return (
+            "this repository token is not valid here: it was replaced by a newer one, or the repository was "
+            "disconnected. Ask an administrator for the current token and save it as the CI secret"
+        )
+    if raw.startswith("mst_u_"):
+        return (
+            "this sign-in key is not valid here: it was revoked, or its account is disabled. "
+            "Ask an administrator, then run 'memscan team login' again"
+        )
+    return "that is not a memscan Team token; send 'Authorization: Bearer <token>'"
 
 
 def asset(name: str) -> bytes:
@@ -192,7 +243,9 @@ class Api:
         return out
 
     def health(self, r: Request) -> dict[str, Any]:
-        self.team.db.one("SELECT 1 AS ok")
+        """Liveness: the process answers and its database can be written to. Says nothing else."""
+        if not self.team.healthy():
+            raise TeamError("the database cannot be written to", 503)
         return {"status": "ok"}
 
     def sign_in(self, r: Request) -> dict[str, Any]:
@@ -201,7 +254,12 @@ class Api:
         if actor is None or actor.user is None:
             if not self.app.signins.allow(r.ip):
                 raise TeamError("too many failed sign-in attempts from this address; wait a few minutes", 429)
-            self.team.log("anonymous", "signin.failed", detail="sign-in key")
+            # Where it came from, and whose key it was if the key exists but its owner is disabled. The
+            # address is the connection's (or the proxy's word for it), so it is an address and nothing
+            # else; the key is never written down.
+            self.team.log(
+                "anonymous", "signin.failed", subject=self.team.key_owner(key), detail=f"sign-in key, from {r.ip}"
+            )
             raise TeamError("that sign-in key is not valid", 401)
         raw, csrf = self.team.start_session(actor.user["id"], actor.token_id)
         self.team.log(actor.label, "signin", detail="sign-in key")
@@ -219,10 +277,18 @@ class Api:
         return self.team.overview()
 
     def proposals(self, r: Request) -> dict[str, Any]:
+        """One page of a list of proposals, newest first, and how many the list holds in all. `before` is
+        the id of the last proposal the caller already has."""
         status = r.query.get("status", "open")
-        if status not in ("open", "decided", "all", "approved", "rejected", "applied", "merged", "withdrawn"):
+        if status not in _STATUSES:
             raise TeamError("unknown status")
-        return {"proposals": self.team.proposals(status, r.query.get("repo", "")[:420])}
+        repo, limit = r.query.get("repo", "")[:420], max(1, min(r.number("limit", PAGE), MAX_PAGE))
+        found = self.team.proposals(status, repo, limit + 1, r.number("before"))
+        return {
+            "proposals": found[:limit],
+            "total": self.team.count_proposals(status, repo),
+            "more": len(found) > limit,
+        }
 
     def proposal(self, r: Request) -> dict[str, Any]:
         return {"proposal": self.team.proposal_view(int(r.match["id"]))}
@@ -240,7 +306,13 @@ class Api:
         return {"proposal": self.team.reopen(int(r.match["id"]), r.user)}
 
     def memories(self, r: Request) -> dict[str, Any]:
-        return {"memories": self.team.search(r.query.get("q", "")[:300], r.query.get("repo", "")[:420])}
+        """One page of a search of the memory in effect, and how many memories match in all."""
+        query, repo = r.query.get("q", "")[:300], r.query.get("repo", "")[:420]
+        limit = max(1, min(r.number("limit", PAGE), MAX_PAGE))
+        return {
+            "memories": self.team.search(query, repo, limit, r.number("offset")),
+            "total": self.team.count_memories(query, repo),
+        }
 
     def events(self, r: Request) -> dict[str, Any]:
         return {"events": self.team.events(r.number("limit", 200), r.number("before"))}
@@ -364,6 +436,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.connection.settimeout(30)
 
     def handle_one_request(self) -> None:
+        if self.server.stopping:  # no new request on a connection that was kept open
+            self.close_connection = True
+            return
         # A fresh allowance for each request, waiting for it included: an idle or dripping connection is
         # cut off when it runs out, however slowly its bytes arrive.
         self.server.allow(self.connection, REQUEST_SECONDS)
@@ -376,7 +451,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def parse_request(self) -> bool:
         self._body_taken = False
         self._length = 0
+        self._refused = ""
         return super().parse_request()
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        """What http.server itself refuses (a method this server has no use for, a request line it cannot
+        read) is answered like everything else: JSON, the usual headers, a line in the log, and nothing
+        of the request repeated back."""
+        self.close_connection = True
+        headers = getattr(self, "headers", None)
+        if headers is not None and not self._body_taken:
+            with contextlib.suppress(TeamError):
+                self._length = self._framing()
+            self._discard_body()
+        try:
+            text = _REFUSALS.get(code) or http.HTTPStatus(code).phrase.lower()
+        except ValueError:
+            text = "the request was refused"
+        body = json.dumps({"ok": False, "error": text}).encode()
+        self.send_response(code)
+        for name, value in self._headers("application/json; charset=utf-8", len(body)).items():
+            self.send_header(name, value)
+        self.end_headers()
+        if getattr(self, "command", None) != "HEAD":
+            self.wfile.write(body)
+        method = inline(str(getattr(self, "command", None) or "?"), 20)
+        path = inline(urlsplit(str(getattr(self, "path", ""))[:2048]).path[:400], 200)
+        where = self._ip() if headers is not None else str(self.client_address[0])
+        sys.stderr.write(f"{self.log_date_time_string()} {where} {method} {path} {code}\n")
 
     # --- Answers ----------------------------------------------------------------------------------------
 
@@ -389,11 +491,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return str(ipaddress.ip_address(last))
         return str(self.client_address[0])
 
-    def _send(self, status: int, body: bytes, content_type: str, extra: dict[str, str] | None = None) -> None:
-        self.send_response(status)
+    def _headers(self, content_type: str, length: int) -> dict[str, str]:
         headers = {
             "Content-Type": content_type,
-            "Content-Length": str(len(body)),
+            "Content-Length": str(length),
             "Content-Security-Policy": CSP,
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",
@@ -404,6 +505,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             headers["Strict-Transport-Security"] = "max-age=31536000"
         if self.close_connection:
             headers["Connection"] = "close"
+        return headers
+
+    def _send(self, status: int, body: bytes, content_type: str, extra: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        headers = self._headers(content_type, len(body))
         headers.update(extra or {})
         for name, value in headers.items():
             self.send_header(name, value.replace("\r", "").replace("\n", ""))  # one header is one line
@@ -462,15 +568,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # --- Dispatch ---------------------------------------------------------------------------------------
 
     def _handle(self) -> None:
+        self.server.begin()
         try:
             self._route()
         except TeamError as e:
             self._fail(e.status, str(e))
         except Exception:
-            traceback.print_exc(file=sys.stderr)
+            if not self.server.stopping:  # a request cut off at shutdown is not a fault to report
+                traceback.print_exc(file=sys.stderr)
             self._fail(500, "the server hit an error; it has been logged")
         finally:
             self._discard_body()  # the connection is closing if anything is unread; spare the client a reset
+            self.server.end()
 
     do_GET = do_POST = do_DELETE = do_HEAD = _handle
 
@@ -500,11 +609,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # Until the body has been read, whatever follows on this connection is not a request.
             self.close_connection = True
         self._keep_alive = keep_alive
-        if self.headers.get("Host", "") not in self.app.hosts:
-            self._fail(421, "this server is not known by that name")
-            return
         parts = urlsplit(self.path)
         path = parts.path
+        host = self.headers.get("Host", "")
+        # Health says only that the server is up, and whatever checks it (a load balancer, a container
+        # platform) asks at the address it routes to, not by name. Every other request must use the name.
+        probe = path == "/api/health" and self.command == "GET" and names_an_address(host)
+        if host not in self.app.hosts and not probe:
+            self._fail(421, "this server is not known by that name")
+            return
         if self.command in ("GET", "HEAD"):
             if path in ASSETS:
                 name, content_type = ASSETS[path]
@@ -532,8 +645,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if header:
             scheme, _, raw = header.partition(" ")
             actor = self.app.team.authenticate(raw.strip()) if scheme.lower() == "bearer" else None
-            if actor is None and not self.app.bad_tokens.allow(self._ip()):
-                raise TeamError("too many requests with a wrong token; wait a few minutes", 429)
+            if actor is None:
+                if not self.app.bad_tokens.allow(self._ip()):
+                    raise TeamError("too many requests with a wrong token; wait a few minutes", 429)
+                self._refused = _refused_token(raw.strip())
             return actor, False, "", ""
         raw_cookie = self._session_cookie()
         found = self.app.team.session(raw_cookie) if raw_cookie else None
@@ -592,7 +707,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _authorise(self, access: str, actor: Actor | None, match: re.Match[str]) -> None:
         if actor is None:
-            raise TeamError("sign in first", 401)
+            raise TeamError(self._refused or "sign in first", 401)
         slug = match.groupdict().get("slug")
         own_repo = actor.repo is not None and actor.repo["slug"] == slug
         if access == "token":
@@ -633,6 +748,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 429, "Sign-in failed", "Sign-in failed: too many attempts from this address; wait a few minutes."
             )
             return
+        who = ""  # the address the provider vouched for, once it has
         try:
             if starting:
                 location, binder = oidc.start()
@@ -640,6 +756,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(302, b"", "text/plain", headers)
                 return
             claims = oidc.finish(query, self._cookie(self.app.sso_cookie))
+            who = claims["email"]
             user = team.user_by_email(claims["email"])
             if user is None:
                 if not oidc.config.allowed_domains:
@@ -664,7 +781,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # in the audit log, which anyone could otherwise fill.
             self._page(403, "Sign-in failed", f"Sign-in failed: {e}.")
         except (OidcError, TeamError) as e:
-            team.log("anonymous", "signin.failed", detail=f"single sign-on: {e}")
+            if isinstance(e, ProviderError):
+                # Nobody can sign in this way until it is fixed, and only the operator can fix it.
+                sys.stderr.write(
+                    f"memscan-team: single sign-on is not working: {inline(str(e), 300)}. "
+                    "Check [oidc] issuer and that this server can reach it.\n"
+                )
+            team.log("anonymous", "signin.failed", subject=who, detail=f"single sign-on: {e}, from {self._ip()}")
             self._page(403, "Sign-in failed", f"Sign-in failed: {e}.")
 
 
@@ -675,12 +798,38 @@ class _Server(http.server.ThreadingHTTPServer):
     request_queue_size = 64
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
+        # Before the address is bound: if that fails, the base class closes the server at once.
         self._guard = threading.Lock()
         self._active = 0
+        self._under_way = 0
         self._deadlines: dict[socket.socket, float] = {}
         self._closing = threading.Event()
+        self.stopping = False
+        super().__init__(*args, **kwargs)
         threading.Thread(target=self._reap, name="memscan-team-deadlines", daemon=True).start()
+
+    # Requests under way, so that stopping can wait for them. A connection that is only being kept open
+    # does not count.
+
+    def begin(self) -> None:
+        with self._guard:
+            self._under_way += 1
+
+    def end(self) -> None:
+        with self._guard:
+            self._under_way -= 1
+
+    def under_way(self) -> int:
+        with self._guard:
+            return self._under_way
+
+    def drain(self, seconds: float) -> int:
+        """Take no new requests, give the ones under way `seconds` to finish, and return how many did not."""
+        self.stopping = True
+        until = time.monotonic() + seconds
+        while self.under_way() and time.monotonic() < until:
+            time.sleep(0.02)
+        return self.under_way()
 
     # One thread serves one connection, so connections are capped, and none may take forever.
 
@@ -728,21 +877,65 @@ class _Server(http.server.ThreadingHTTPServer):
         super().server_close()
 
 
+class _Server6(_Server):
+    address_family = socket.AF_INET6
+
+
 def make_server(app: App, host: str = "127.0.0.1", port: int = 0) -> _Server:
-    server = _Server((host, port), None)
+    """A server bound to `host` and `port`. Raises OSError if that address cannot be listened on."""
+    server = (_Server6 if ":" in host else _Server)((host, port), None)
     actual = server.server_address[1]
-    app.hosts = frozenset({*app.hosts, f"127.0.0.1:{actual}", f"localhost:{actual}"})
+    app.hosts = frozenset({*app.hosts, f"127.0.0.1:{actual}", f"localhost:{actual}", f"[::1]:{actual}"})
     server.RequestHandlerClass = type("BoundHandler", (Handler,), {"app": app, "api": Api(app)})
     return server
 
 
-def serve(app: App, host: str, port: int, ready: Callable[[str], None] | None = None) -> None:
-    server = make_server(app, host, port)
+def run(server: _Server, ready: Callable[[str], None] | None = None, *, deadline: float = SHUTDOWN_SECONDS) -> None:
+    """Serve until told to stop, then stop cleanly.
+
+    SIGTERM (what a container platform or a service manager sends) and SIGINT (Ctrl-C) both mean: take no
+    new requests, let the ones under way finish within `deadline` seconds, and say so in one line. SIGHUP
+    is often sent to mean 'read your settings again', which this server does not do; it says that and
+    carries on, where the default would be to die without a word."""
+    why: list[str] = []
+
+    def stop(number: int, _frame: Any) -> None:
+        if not why:
+            why.append(signal.Signals(number).name)
+            # shutdown() waits for serve_forever() to return, and this handler runs inside it.
+            threading.Thread(target=server.shutdown, name="memscan-team-stop", daemon=True).start()
+
+    def hangup(_number: int, _frame: Any) -> None:
+        sys.stderr.write(
+            "memscan-team: SIGHUP received. Settings are read at start-up only; "
+            "restart the server (SIGTERM, then start it again) to apply a change.\n"
+        )
+
+    previous: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for name, handler in (("SIGTERM", stop), ("SIGINT", stop), ("SIGHUP", hangup)):
+            number = getattr(signal, name, None)
+            if number is not None:
+                previous[number] = signal.signal(number, handler)
+    host, port = str(server.server_address[0]), int(server.server_address[1])
     if ready:
-        ready(f"http://{host}:{server.server_address[1]}")
+        ready(f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}")
     try:
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
-        pass
+        why.append("SIGINT")
     finally:
+        cut_off = server.drain(deadline)
         server.server_close()
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        ending = (
+            f"{cut_off} request(s) were still running after {deadline:g} seconds and were cut off"
+            if cut_off
+            else "every request under way had finished"
+        )
+        sys.stderr.write(f"memscan Team stopped ({why[0] if why else 'shutdown'}): {ending}.\n")
+
+
+def serve(app: App, host: str, port: int, ready: Callable[[str], None] | None = None) -> None:
+    run(make_server(app, host, port), ready)

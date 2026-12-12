@@ -61,6 +61,15 @@ MAX_KEYS = 20  # sign-in keys per person
 MAX_LISTED = 1000  # memories returned for one repository; search reaches the rest
 MAX_FIELD = 300  # a single-line field, as in an entry's front matter
 MAX_ID = 2**63 - 1
+MAX_REASON = 300  # a review's comment; the repository's decision log keeps this many characters of a reason
+PAGE = 100  # proposals or memories in one answer, unless the caller asks for another number
+MAX_PAGE = 200
+HEALTH_SECONDS = 5.0  # how long one check that the database can be written to is trusted
+RULE_FIELDS = ("repo", "path", "reviewers", "min_approvals", "allow_self", "note")
+OVERRIDDEN = (
+    "The repository approved this text itself, so the rejection here did not take effect. "
+    "Retire the memory in the repository if it should go."
+)
 _WHOLE = MAX_BODY * 12
 _FP = re.compile(r"[0-9a-f]{20}\Z")
 OUTSTANDING = ("open", "approved", "applied")  # not yet on the repository's default branch
@@ -271,6 +280,16 @@ class Team:
     def __init__(self, db: Database, notifier: Notifier | None = None):
         self.db = db
         self.notifier = notifier
+        self._probe: tuple[float, bool] = (float("-inf"), False)
+
+    def healthy(self) -> bool:
+        """Can the database be written to? Checked for real at most once every few seconds, so that the
+        health endpoint, which anyone can call, is never a way to make the server write."""
+        at, well = self._probe
+        if time.monotonic() - at > HEALTH_SECONDS:
+            well = self.db.writable()
+            self._probe = (time.monotonic(), well)
+        return well
 
     # --- Audit log --------------------------------------------------------------------------------------
 
@@ -293,7 +312,7 @@ class Team:
         for row in self.db.all("SELECT * FROM events ORDER BY id"):
             cells = [row["id"], row["at"], row["actor"], row["action"], row["repo"], row["subject"], row["detail"]]
             # A cell that starts with =, +, - or @ is run as a formula by spreadsheets: neutralise it.
-            writer.writerow(["'" + c if isinstance(c, str) and c[:1] in "=+-@\t\r" else c for c in cells])
+            writer.writerow(["'" + c if isinstance(c, str) and c and c[0] in "=+-@\t\r" else c for c in cells])
         return out.getvalue()
 
     def _notify(self, event: str, repo: str, text: str, path: str = "") -> None:
@@ -351,6 +370,7 @@ class Team:
             if new_disabled:
                 self.db.run("DELETE FROM sessions WHERE user_id = ?", (user_id,))
             self.log(actor, "user.changed", subject=user["email"], detail=f"role={new_role} disabled={new_disabled}")
+        self.settle()  # an approval that did not count before may count now
         return self.user(user_id)
 
     def bind_subject(self, user_id: int, subject: str) -> bool:
@@ -392,16 +412,34 @@ class Team:
             (user_id,),
         )
 
-    def revoke_key(self, token_id: int, actor: Actor) -> None:
+    def revoke_key(self, token_id: int, actor: Actor | None, *, operator: str = "") -> None:
+        """Revoke a sign-in key. `operator` names whoever runs the server's own command line, who needs no
+        account here; over HTTP it is the caller in `actor`, who may revoke their own keys or, as an
+        administrator, anyone's."""
         found = self.db.one("SELECT * FROM tokens WHERE id = ? AND kind = 'user'", (token_id,))
         if found is None:
             raise TeamError("no such key", 404)
-        if actor.role != "admin" and (actor.user is None or actor.user["id"] != found["user_id"]):
-            raise TeamError("only an administrator can revoke someone else's key", 403)
+        if not operator:
+            if actor is None:
+                raise TeamError("sign in first", 401)
+            if actor.role != "admin" and (actor.user is None or actor.user["id"] != found["user_id"]):
+                raise TeamError("only an administrator can revoke someone else's key", 403)
+        who = operator or (actor.label if actor is not None else "system")
         with self.db.tx():
             self.db.run("DELETE FROM sessions WHERE token_id = ?", (token_id,))  # sessions it opened end with it
             self.db.run("DELETE FROM tokens WHERE id = ?", (token_id,))
-            self.log(actor.label, "key.revoked", subject=self.user(found["user_id"])["email"], detail=found["label"])
+            self.log(who, "key.revoked", subject=self.user(found["user_id"])["email"], detail=found["label"])
+
+    def key_owner(self, raw: Any) -> str:
+        """The address of the person a sign-in key belongs to, or ''. For the audit log, when a key that
+        exists is refused because its owner is disabled; the key itself is never recorded."""
+        if not isinstance(raw, str) or not raw.startswith("mst_u_") or len(raw) > 200:
+            return ""
+        found = self.db.one(
+            "SELECT u.email FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.hash = ? AND t.kind = 'user'",
+            (hash_secret(raw),),
+        )
+        return str(found["email"]) if found else ""
 
     def authenticate(self, raw: str) -> Actor | None:
         """The owner of a sign-in key or a repository token, or None."""
@@ -563,6 +601,10 @@ class Team:
         score = score if isinstance(score, int) and not isinstance(score, bool) and 0 <= score <= 100 else None
         slug = repo["slug"]
         stats = {"memories": 0, "inbox": 0, "new_proposals": 0, "merged": 0, "withdrawn": 0, "recorded": 0}
+        # What a limit cut off. The repository is told, so that nothing is left out without anyone knowing.
+        stats["memories_left_out"] = _beyond(payload.get("memories"), MAX_MEMORIES)
+        stats["inbox_left_out"] = _beyond(payload.get("inbox"), MAX_INBOX)
+        stats["overridden"] = 0
 
         # Memory in effect. Text is stored in the form it is shown in, worked out once per text.
         shown_before = {
@@ -665,6 +707,30 @@ class Team:
                 stats["inbox"] += 1
                 if made["new"]:
                     stats["new_proposals"] += 1
+                    self.log(
+                        actor,
+                        "proposal.created",
+                        repo=slug,
+                        subject=f"#{made['id']}",
+                        detail="an entry in the repository's inbox",
+                    )
+            # A rejection the repository did not follow: the text is in effect there all the same. It must
+            # not go on reading as a plain rejection.
+            for p in self.db.all(
+                "SELECT id, fp FROM proposals WHERE repo_id = ? AND status = 'rejected'", (repo["id"],)
+            ):
+                if p["fp"] in in_effect:
+                    self.db.run(
+                        "UPDATE proposals SET status = 'overridden', note = ? WHERE id = ?", (OVERRIDDEN, p["id"])
+                    )
+                    stats["overridden"] += 1
+                    self.log(
+                        actor,
+                        "proposal.overridden",
+                        repo=slug,
+                        subject=f"#{p['id']}",
+                        detail="rejected here, but the repository approved the text itself and it is in effect",
+                    )
             # Then settle every undecided or unapplied proposal against what the repository now holds.
             pending = self.db.all(
                 "SELECT * FROM proposals WHERE repo_id = ? AND (status IN ('open', 'approved', 'applied') "
@@ -756,7 +822,7 @@ class Team:
         if existing is not None:
             status, recorded = existing["status"], bool(existing["applied"])
             authors = {a for a in _loads(existing["authors"], []) if isinstance(a, str)}
-            brought_back = (status == "rejected" and recorded) or (status == "merged" and not active)
+            brought_back = (status == "rejected" and recorded) or (status in ("merged", "overridden") and not active)
             if origin == "inbox" and status in OUTSTANDING:
                 changed = existing["digest"] != draft.digest
                 if not changed:
@@ -872,7 +938,9 @@ class Team:
             )
         return results
 
-    def proposals(self, status: str = "open", repo: str = "", limit: int = 300) -> list[dict[str, Any]]:
+    @staticmethod
+    def _proposals_where(status: str, repo: str) -> tuple[str, list[Any]]:
+        """The WHERE clause for a list of proposals: fixed fragments, every value a bound parameter."""
         where, params = ["1 = 1"], []
         if status == "decided":
             where.append("p.status != 'open'")
@@ -882,14 +950,33 @@ class Team:
         if repo:
             where.append("r.slug = ?")
             params.append(repo)
-        # The WHERE clause is assembled from the fixed fragments above; every value is a bound parameter.
+        return " AND ".join(where), params
+
+    def proposals(
+        self, status: str = "open", repo: str = "", limit: int = 300, before: int = 0
+    ) -> list[dict[str, Any]]:
+        """Proposals, newest first. `before` is the id of the last one already held: the next page starts
+        below it, so a list that people are deciding from never skips or repeats one as it changes."""
+        where, params = self._proposals_where(status, repo)
+        if before:
+            where += " AND p.id < ?"
+            params.append(before)
         rows = self.db.all(
             "SELECT p.*, r.slug FROM proposals p JOIN repos r ON r.id = p.repo_id WHERE "  # noqa: S608
-            + " AND ".join(where)
-            + " ORDER BY CASE p.status WHEN 'open' THEN 0 ELSE 1 END, p.id DESC LIMIT ?",
+            + where
+            + " ORDER BY p.id DESC LIMIT ?",
             (*params, max(1, min(limit, 1000))),
         )
         return [self._proposal_out(p) for p in rows]
+
+    def count_proposals(self, status: str = "open", repo: str = "") -> int:
+        """How many proposals a list holds in all, whatever part of it has been fetched."""
+        where, params = self._proposals_where(status, repo)
+        found = self.db.one(
+            "SELECT COUNT(*) AS n FROM proposals p JOIN repos r ON r.id = p.repo_id WHERE " + where,  # noqa: S608
+            params,
+        )
+        return int(found["n"]) if found else 0
 
     def proposal(self, proposal_id: int) -> dict[str, Any]:
         found = self.db.one(
@@ -1003,6 +1090,8 @@ class Team:
             "decided": p["decided"],
             "applied": p["applied"],
             "note": p["note"],
+            # The repository said it could not carry this decision out; `note` is its reason.
+            "skipped": bool(p["note"]) and p["status"] in ("approved", "applied", "rejected"),
             "blocked": bool(p["blocked"]),
             # The repository rejected or retired this text before: approving it brings it back.
             "revived": bool(p["revived"]) if p["status"] != "open" else self._was_dismissed(p["repo_id"], p["fp"]),
@@ -1026,6 +1115,8 @@ class Team:
             raise TeamError("only reviewers and administrators can review proposals", 403)
         if verdict not in ("approve", "reject"):
             raise TeamError("the verdict is 'approve' or 'reject'")
+        if len(comment) > MAX_REASON:
+            raise TeamError(f"a comment is at most {MAX_REASON} characters, so that the repository keeps all of it")
         decided = ""
         with self.db.tx():
             p = self.proposal(proposal_id)
@@ -1037,15 +1128,17 @@ class Team:
                     "it can only be rejected, or fixed in the repository",
                     409,
                 )
-            if verdict == "approve":
-                solo = [r for r in self.requirements(p, []) if not r["allow_self"]]
-                if solo and str(user["email"]).casefold() in self._proposers(p):
-                    raise TeamError("you proposed this memory, so someone else has to approve it", 409)
+            # The proposer's approval counts only towards rules that say so (see requirements()). It is
+            # refused when no rule that applies lets it count, and taken when one does: otherwise a rule
+            # that names the proposer could never be met.
+            mine = verdict == "approve" and str(user["email"]).casefold() in self._proposers(p)
+            if mine and not any(r["allow_self"] for r in self.requirements(p, [])):
+                raise TeamError("you proposed this memory, so someone else has to approve it", 409)
             self.db.run(
                 "INSERT INTO reviews(proposal_id, user_id, verdict, comment, created) VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(proposal_id, user_id) DO UPDATE SET verdict = excluded.verdict, "
                 "comment = excluded.comment, created = excluded.created",
-                (proposal_id, user["id"], verdict, inline(comment, 500), now()),
+                (proposal_id, user["id"], verdict, inline(comment, MAX_REASON), now()),
             )
             self.log(
                 user["email"],
@@ -1190,8 +1283,11 @@ class Team:
                 if not is_id(proposal_id):
                     continue
                 reason = _text(item, "reason", 300)
+                # A decision the repository skipped is not in its pull request, whatever an earlier run did.
                 changed = self.db.run(
-                    "UPDATE proposals SET note = ? WHERE id = ? AND repo_id = ? AND note != ? "
+                    "UPDATE proposals SET note = ?, applied = CASE status WHEN 'applied' THEN '' ELSE applied END, "
+                    "status = CASE status WHEN 'applied' THEN 'approved' ELSE status END "
+                    "WHERE id = ? AND repo_id = ? AND (note != ? OR status = 'applied') "
                     "AND status IN ('approved', 'applied', 'rejected')",
                     (reason, proposal_id, repo["id"], reason),
                 )
@@ -1211,6 +1307,10 @@ class Team:
     def add_rule(self, data: Any, actor: str) -> dict[str, Any]:
         if not isinstance(data, dict):
             raise TeamError("send a rule")
+        unknown = sorted(inline(str(k), 40) for k in data if k not in RULE_FIELDS)
+        if unknown:
+            # A misspelt 'min_approvals' must not quietly become a rule that needs one approval.
+            raise TeamError(f"unknown field(s) {', '.join(unknown[:5])}; a rule has: {', '.join(RULE_FIELDS)}")
         repo = data.get("repo", "*")
         path = data.get("path", "")
         reviewers = data.get("reviewers", [])
@@ -1231,6 +1331,16 @@ class Team:
             raise TeamError("'min_approvals' is a number from 1 to 10")
         if reviewers and needed > len({e.casefold() for e in reviewers}):
             raise TeamError("the rule asks for more approvals than it names reviewers")
+        # A rule that names someone who cannot approve can never be met: every proposal under it would wait
+        # for ever. Say so now, to the person adding it.
+        people = {str(u["email"]).casefold(): u for u in self.db.all("SELECT email, role, disabled FROM users")}
+        for address in sorted({e.casefold() for e in reviewers}):
+            person = people.get(address)
+            if person is None:
+                raise TeamError(f"no one here has the address {address}; add them as a reviewer first")
+            if person["disabled"] or person["role"] not in ("admin", "reviewer"):
+                state = "is disabled" if person["disabled"] else "is a member, not a reviewer"
+                raise TeamError(f"{address} {state}, so their approval could never count")
         rule_id = self.db.run(
             "INSERT INTO rules(repo, path, reviewers, min_approvals, allow_self, note, created) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1248,14 +1358,61 @@ class Team:
         return next(r for r in self.rules() if r["id"] == rule_id)
 
     def remove_rule(self, rule_id: int, actor: str) -> None:
-        if not self.db.run("DELETE FROM rules WHERE id = ?", (rule_id,)):
+        found = self.db.one("SELECT * FROM rules WHERE id = ?", (rule_id,))
+        if found is None or not self.db.run("DELETE FROM rules WHERE id = ?", (rule_id,)):
             raise TeamError("no such rule", 404)
-        self.log(actor, "rule.removed", subject=f"rule {rule_id}")
+        self.log(
+            actor,
+            "rule.removed",
+            repo=found["repo"],
+            subject=f"rule {rule_id}",
+            detail=f"path={found['path']} min={found['min_approvals']}",
+        )
+        self.settle()  # proposals it held back may have all the approvals they need
+
+    def settle(self) -> int:
+        """Approve every open proposal whose approvals already meet the rules, and say how many.
+
+        A decision is normally taken when a review arrives. When a rule is removed or someone's role
+        changes, a proposal can meet its rules with no review to come: without this it would wait for ever
+        with every requirement shown as met."""
+        settled: list[dict[str, Any]] = []
+        with self.db.tx():
+            rows = self.db.all(
+                "SELECT p.*, r.slug FROM proposals p JOIN repos r ON r.id = p.repo_id "
+                "WHERE p.status = 'open' AND p.blocked = 0 AND EXISTS "
+                "(SELECT 1 FROM reviews v WHERE v.proposal_id = p.id AND v.verdict = 'approve') ORDER BY p.id"
+            )
+            for p in rows:
+                if not all(r["met"] for r in self.requirements(p, self._reviews(p["id"]))):
+                    continue
+                revived = int(self._was_dismissed(p["repo_id"], p["fp"]))
+                self.db.run(
+                    "UPDATE proposals SET status = 'approved', decided = ?, revived = ? WHERE id = ?",
+                    (now(), revived, p["id"]),
+                )
+                self.log(
+                    "system",
+                    "proposal.approved",
+                    repo=p["slug"],
+                    subject=f"#{p['id']}",
+                    detail="its approvals now meet the rules",
+                )
+                settled.append(p)
+        for p in settled:
+            title = _first_line(p["body"], 80)
+            self._notify(
+                "proposal.approved",
+                p["slug"],
+                f'"{title}" was approved in {p["slug"]}: its approvals now meet the rules.',
+                "/#/inbox",
+            )
+        return len(settled)
 
     # --- Search -----------------------------------------------------------------------------------------
 
-    def search(self, query: str, repo: str = "", limit: int = 100) -> list[dict[str, Any]]:
-        """Approved memory across every repository. Every word of the query must appear."""
+    @staticmethod
+    def _search_where(query: str, repo: str) -> tuple[str, list[Any]]:
         words = [w for w in query.split()[:8] if w]
         where, params = ["m.active = 1"], []
         for w in words:
@@ -1264,13 +1421,28 @@ class Team:
         if repo:
             where.append("r.slug = ?")
             params.append(repo)
+        return " AND ".join(where), params
+
+    def search(self, query: str, repo: str = "", limit: int = PAGE, offset: int = 0) -> list[dict[str, Any]]:
+        """Approved memory across every repository, in a fixed order. Every word of the query must appear.
+        `offset` is how many of the matches the caller already has."""
+        where, params = self._search_where(query, repo)
         rows = self.db.all(
             "SELECT m.*, r.slug FROM memories m JOIN repos r ON r.id = m.repo_id WHERE "  # noqa: S608
-            + " AND ".join(where)
-            + " ORDER BY r.slug, m.type, m.id LIMIT ?",
-            (*params, max(1, min(limit, 500))),
+            + where
+            + " ORDER BY r.slug, m.type, m.id LIMIT ? OFFSET ?",
+            (*params, max(1, min(limit, 500)), max(0, min(offset, MAX_ID))),
         )
         return [_memory_out(m, m["slug"]) for m in rows]
+
+    def count_memories(self, query: str, repo: str = "") -> int:
+        """How many memories a search matches in all."""
+        where, params = self._search_where(query, repo)
+        found = self.db.one(
+            "SELECT COUNT(*) AS n FROM memories m JOIN repos r ON r.id = m.repo_id WHERE " + where,  # noqa: S608
+            params,
+        )
+        return int(found["n"]) if found else 0
 
 
 def _table(obj: dict[str, Any], key: str) -> dict[str, Any]:
@@ -1281,6 +1453,11 @@ def _table(obj: dict[str, Any], key: str) -> dict[str, Any]:
 def _kind(obj: dict[str, Any]) -> str:
     value = obj.get("type")
     return value if isinstance(value, str) and value in TYPES else "note"
+
+
+def _beyond(value: Any, limit: int) -> int:
+    """How many items of a list in a snapshot lie past a limit, and so are not kept."""
+    return max(0, len(value) - limit) if isinstance(value, list) else 0
 
 
 def _records(value: Any, limit: int) -> list[dict[str, Any]]:

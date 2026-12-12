@@ -1,10 +1,12 @@
 # Settings for a memscan Team server. Unknown keys are errors, so a typo never switches something off.
 #   memscan-team --config team.toml serve
+# Every memscan-team command needs --config: this file says which database it works on.
 
 # The address people and CI use. It must match exactly: requests for any other Host are refused.
 base_url = "https://memory.example.com"
 
-# Where the database (team.sqlite3) is kept. Back this directory up.
+# Where the database (team.sqlite3) is kept: a directory the server's user can write to. A relative path
+# starts at this file. Back it up with sqlite3's ".backup"; see docs/team.md, "Backup, restore and upgrade".
 data = "/var/lib/memscan-team"
 
 # What to listen on. Keep it on this machine and put a TLS-terminating reverse proxy in front.

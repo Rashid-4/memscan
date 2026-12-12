@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import contextlib
 import datetime as dt
 import os
 import shlex
@@ -62,7 +63,7 @@ def add_parsers(sub: Any) -> None:
     p.add_argument("--type", choices=TYPES, default="note", help="what kind of memory this is (default: note)")
     p.add_argument("--path", action="append", default=[], metavar="GLOB", help="only for these paths (repeatable)")
     p.add_argument("--agent", action="append", default=[], choices=AGENT_IDS, help="only for these agents")
-    p.add_argument("--tag", action="append", default=[], metavar="TAG")
+    p.add_argument("--tag", action="append", default=[], metavar="TAG", help="a label to find it by (repeatable)")
     p.add_argument("--evidence", metavar="REF", help="where this was learned: a file, a pull request, an issue")
     p.add_argument("--expires", metavar="WHEN", help="a date (YYYY-MM-DD), a duration such as 90d, or 'never'")
     p.add_argument("--supersedes", action="append", default=[], metavar="ID", help="replaces this memory on approval")
@@ -95,39 +96,39 @@ def add_parsers(sub: Any) -> None:
     which = p.add_mutually_exclusive_group()
     which.add_argument("--inbox", action="store_true", help="proposals waiting for review")
     which.add_argument("--all", action="store_true", help="approved, shared and proposed")
-    p.add_argument("--format", choices=("text", "json"), default="text")
+    p.add_argument("--format", choices=("text", "json"), default="text", help="output format (default: text)")
 
     p = cmd("show", cmd_show, "show one memory with its provenance and findings")
-    p.add_argument("id", metavar="ID")
+    p.add_argument("id", metavar="ID", help="the memory's id, the start of it (4 characters or more), or its file name")
 
     cmd("review", cmd_review, "review the inbox one proposal at a time")
 
     p = cmd("approve", cmd_approve, "approve proposals")
-    p.add_argument("ids", nargs="*", metavar="ID")
+    p.add_argument("ids", nargs="*", metavar="ID", help="the proposals to approve (or --all)")
     p.add_argument("--all", action="store_true", help="every proposal without blocking findings")
     p.add_argument("--allow-flagged", action="store_true", help="approve even with blocking findings")
     p.add_argument("--no-sync", action="store_true", help="do not update agent files")
 
     p = cmd("reject", cmd_reject, "reject proposals; the same text is not proposed again")
-    p.add_argument("ids", nargs="*", metavar="ID")
-    p.add_argument("--all", action="store_true")
+    p.add_argument("ids", nargs="*", metavar="ID", help="the proposals to reject (or --all)")
+    p.add_argument("--all", action="store_true", help="every proposal in the inbox")
     p.add_argument("--reason", default="", help="why, for the decision log")
 
     p = cmd("retire", cmd_retire, "remove approved memories")
-    p.add_argument("ids", nargs="*", metavar="ID")
+    p.add_argument("ids", nargs="*", metavar="ID", help="the memories to retire (or --expired)")
     p.add_argument("--expired", action="store_true", help="every memory past its expiry date")
-    p.add_argument("--reason", default="")
-    p.add_argument("--no-sync", action="store_true")
+    p.add_argument("--reason", default="", help="why, for the decision log")
+    p.add_argument("--no-sync", action="store_true", help="do not update agent files")
 
     p = cmd("renew", cmd_renew, "change when approved memories expire")
-    p.add_argument("ids", nargs="+", metavar="ID")
+    p.add_argument("ids", nargs="+", metavar="ID", help="the approved memories to renew")
     p.add_argument("--expires", required=True, metavar="WHEN", help="a date, a duration such as 180d, or 'never'")
 
     p = cmd("sync", cmd_sync, "write approved memory into each agent's own files")
     p.add_argument("--check", action="store_true", help="change nothing; exit 1 if any file is out of date")
 
     p = cmd("context", cmd_context, "print the memory that applies to an agent working on a path")
-    p.add_argument("--agent", choices=AGENT_IDS)
+    p.add_argument("--agent", choices=AGENT_IDS, help="the agent to show memory for (default: memory for every agent)")
     p.add_argument("--path", metavar="PATH", help="a file or directory, relative to the repository root")
 
     p = cmd(
@@ -138,7 +139,9 @@ def add_parsers(sub: Any) -> None:
         "JSON or JSON Lines export from a memory service.",
     )
     p.add_argument("file", nargs="?", metavar="FILE", help="an export to audit instead of this repository's store")
-    p.add_argument("--format", choices=("text", "json", "markdown"), default="text")
+    p.add_argument(
+        "--format", choices=("text", "json", "markdown"), default="text", help="output format (default: text)"
+    )
     p.add_argument("--fail-under", type=int, metavar="SCORE", help="exit 1 if the score is below SCORE")
 
     p = cmd(
@@ -158,11 +161,13 @@ def add_parsers(sub: Any) -> None:
         '  excludes = ["pages router"]\n'
         "  max-tokens = 800",
     )
-    p.add_argument("--format", choices=("text", "json"), default="text")
+    p.add_argument("--format", choices=("text", "json"), default="text", help="output format (default: text)")
 
     p = cmd("diff", cmd_diff, "summarise how memory differs from another commit, for review")
     p.add_argument("--base", required=True, metavar="REF", help="the commit to compare with, e.g. origin/main")
-    p.add_argument("--format", choices=("text", "json", "markdown"), default="text")
+    p.add_argument(
+        "--format", choices=("text", "json", "markdown"), default="text", help="output format (default: text)"
+    )
     p.add_argument("--markdown", metavar="FILE", help="also append the Markdown summary to FILE")
 
     p = cmd("serve", cmd_serve, "run an MCP server so agents can search memory and propose new memory")
@@ -177,14 +182,19 @@ def add_parsers(sub: Any) -> None:
     p.add_argument("--no-open", action="store_true", help="print the address instead of opening a browser")
 
     p = cmd("export", cmd_export, "export approved memory as JSON or Markdown")
-    p.add_argument("--format", choices=("json", "markdown"), default="json")
-    p.add_argument("-o", "--output", metavar="FILE")
+    p.add_argument(
+        "--format",
+        choices=("json", "markdown"),
+        default="json",
+        help="json keeps scope, agents, tags and expiry; markdown keeps the text, type and path scope (default: json)",
+    )
+    p.add_argument("-o", "--output", metavar="FILE", help="write the export to FILE instead of stdout")
 
     p = cmd("pull", cmd_pull, "refresh memory shared from other repositories")
-    p.add_argument("names", nargs="*", metavar="SOURCE")
+    p.add_argument("names", nargs="*", metavar="SOURCE", help="only these [[memory.source]] names (default: all)")
 
     p = cmd("status", cmd_status, "show the state of the memory store")
-    p.add_argument("--format", choices=("text", "json"), default="text")
+    p.add_argument("--format", choices=("text", "json"), default="text", help="output format (default: text)")
 
 
 # --- Helpers ------------------------------------------------------------------------------------------
@@ -203,6 +213,8 @@ def expiry(value: str) -> str:
     if value.lower() in ("never", "none"):
         return ""
     if parse_date(value) is not None:
+        if value < today().isoformat():
+            warn(f"{value} is in the past, so the memory counts as expired straight away")
         return value
     try:
         days = config.parse_duration(value, "--expires")
@@ -311,33 +323,42 @@ def cmd_add(args: argparse.Namespace) -> int:
     store = open_store(args)
     for ref in args.supersedes:
         store.find(ref)  # fail early on a typo
-    outcome = store.propose(
-        _read_text(args.text),
-        type=args.type,
-        paths=tuple(args.path),
-        agents=tuple(args.agent),
-        tags=tuple(args.tag),
-        evidence=args.evidence or "",
-        expires=expiry(args.expires) if args.expires else "",
-        supersedes=tuple(store.find(ref).id for ref in args.supersedes),
-        allow_flagged=args.allow_flagged,
-        again=args.again,
-    )
-    say(_outcome_line(outcome, store))
-    if outcome.status in ("blocked", "dismissed"):
-        return EXIT_FINDINGS
-    if outcome.status == "invalid":
-        return EXIT_ERROR
-    if outcome.status == "added" and outcome.entry is not None:
-        if args.approve:
-            store.approve(outcome.entry, allow_flagged=args.allow_flagged)
-            say(f"Approved as {store.me}.")
-            _after_change(store, args)
-        else:
-            for line in _related_lines(store, outcome.entry):
-                say(line)
-            say(f"Review it with 'memscan review', or approve it with 'memscan approve {_id(outcome.entry)}'.")
+    text = _read_text(args.text)  # before the lock is taken: this may wait for someone to type
+    expires = expiry(args.expires) if args.expires else ""
+    with store.locked():
+        store.load()  # as the last command to change the store left it
+        outcome = store.propose(
+            text,
+            type=args.type,
+            paths=tuple(args.path),
+            agents=tuple(args.agent),
+            tags=tuple(args.tag),
+            evidence=args.evidence or "",
+            expires=expires,
+            supersedes=tuple(store.find(ref).id for ref in args.supersedes),
+            allow_flagged=args.allow_flagged,
+            again=args.again,
+        )
+        say(_outcome_line(outcome, store))
+        if outcome.status in ("blocked", "dismissed"):
+            return EXIT_FINDINGS
+        if outcome.status == "invalid":
+            return EXIT_ERROR
+        if outcome.status == "added" and outcome.entry is not None:
+            if args.approve:
+                store.approve(outcome.entry, allow_flagged=args.allow_flagged)
+                say(f"Approved as {store.me}.")
+                _after_change(store, args)
+            else:
+                for line in _related_lines(store, outcome.entry):
+                    say(line)
+                say(f"Review it with 'memscan review', or approve it with 'memscan approve {_id(outcome.entry)}'.")
     return EXIT_OK
+
+
+# The `source` of what capture read from an agent's own memory on this machine. Those places are scanned by
+# 'memscan --home'; a file given with --from is not.
+_AGENT_SOURCES = ("claude-code", "gemini-cli", "codex")
 
 
 def gather(store: Store, sources: list[str]) -> list[capture.Candidate]:
@@ -366,27 +387,37 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
     counts: Counter[str] = Counter()
     lines: list[str] = []
-    for c in found:
-        if c.personal and not args.include_personal:
-            counts["personal"] += 1
-            continue
-        o = store.propose(
-            c.text,
-            type=c.type,
-            source=c.source,
-            origin=c.origin,
-            allow_flagged=args.allow_flagged,
-            dry_run=args.dry_run,
-        )
-        counts[o.status] += 1
-        where = f"  ({inline(c.origin, 60)})" if c.origin else ""
-        if o.status == "added" and o.entry is not None:
-            lines.append(f"  new      {_id(o.entry):<16} {o.entry.title}{where}")
-        elif o.status == "blocked" and o.entry is not None:
-            rules = ", ".join(sorted({f.rule.id for f in store.blocking(o.findings)}))
-            lines.append(f"  blocked  {rules:<16} {o.entry.title}{where}")
-        elif o.status == "invalid":
-            lines.append(f"  skipped  {inline(o.detail, 80)}{where}")
+    blocked_in: set[str] = set()  # where blocked items came from: "agents" or "files"
+    # A dry run writes nothing, so it takes no lock (and works on a store that cannot be written to).
+    with contextlib.nullcontext() if args.dry_run else store.locked():
+        if not args.dry_run:
+            store.load()  # as the last command to change the store left it
+        for c in found:
+            if c.personal and not args.include_personal:
+                counts["personal"] += 1
+                continue
+            o = store.propose(
+                c.text,
+                type=c.type,
+                source=c.source,
+                origin=c.origin,
+                paths=c.paths,  # a memscan export says where each memory applies; anything else has none
+                agents=c.agents,
+                tags=c.tags,
+                expires=c.expires,
+                allow_flagged=args.allow_flagged,
+                dry_run=args.dry_run,
+            )
+            counts[o.status] += 1
+            where = f"  ({inline(c.origin, 60)})" if c.origin else ""
+            if o.status == "added" and o.entry is not None:
+                lines.append(f"  new      {_id(o.entry):<16} {o.entry.title}{where}")
+            elif o.status == "blocked" and o.entry is not None:
+                rules = ", ".join(sorted({f.rule.id for f in store.blocking(o.findings)}))
+                lines.append(f"  blocked  {rules:<16} {o.entry.title}{where}")
+                blocked_in.add("agents" if c.source in _AGENT_SOURCES else "files")
+            elif o.status == "invalid":
+                lines.append(f"  skipped  {inline(o.detail, 80)}{where}")
 
     labels = [
         ("added", "would be proposed" if args.dry_run else "proposed"),
@@ -402,8 +433,11 @@ def cmd_capture(args: argparse.Namespace) -> int:
         say(line)
     if len(lines) > 200:
         say(f"  ...and {len(lines) - 200} more")
-    if counts["blocked"]:
+    if "agents" in blocked_in:
         say("Blocked items were not written. Run 'memscan --home' to see what the scanner found in the source.")
+    if "files" in blocked_in:
+        # --home does not look at a file given with --from; the audit scans it and names each item.
+        say("Blocked items were not written. Run 'memscan audit FILE' on the file to see what the scanner found.")
     if counts["personal"]:
         say("Personal memories stay on your machine. Pass --include-personal to propose them too.")
     if counts["added"] and not args.dry_run:
@@ -528,109 +562,153 @@ def cmd_review(args: argparse.Namespace) -> int:
             break
         if answer in ("q", "quit"):
             break
-        if answer in ("a", "approve"):
-            try:
-                replaced = store.approve(e)
-            except StoreError as err:
-                say(f"Not approved: {inline(str(err), 400)}")
-                continue
-            approved += 1
-            say(f"Approved {_id(e)}." + (f" Retired {', '.join(_id(x) for x in replaced)}." if replaced else ""))
-        elif answer in ("r", "reject"):
+        if answer in ("e", "edit"):
+            queue[i] = _edit(store, e)
+            continue
+        if answer in ("s", "skip"):
+            i += 1
+            continue
+        if answer not in ("a", "approve", "r", "reject"):
+            # A slip of the finger must not pass over a proposal: ask again.
+            say("Type a to approve, r to reject, e to edit, s to skip or q to stop.")
+            continue
+        reason = ""
+        if answer in ("r", "reject"):
             try:
                 reason = input("Reason (optional) > ").strip()
             except EOFError:
                 reason = ""
-            store.reject(e, reason)
-            rejected += 1
-            say(f"Rejected {_id(e)}.")
-        elif answer in ("e", "edit"):
-            queue[i] = _edit(store, e)
-            continue
+        # The lock is held for the decision only, not while the proposal sits on screen. Another command
+        # may have decided on it meanwhile, so it is looked up again in the store as it is now.
+        with store.locked():
+            store.load()
+            now = next((x for x in store.inbox if x.path == e.path), None)
+            if now is None:
+                say(f"{_id(e)} is no longer in the inbox: another command decided on it.")
+                i += 1
+                continue
+            if view.revision(now) != view.revision(e):
+                say(f"{_id(e)} was changed while it was on screen; here it is again.")
+                queue[i] = now
+                continue
+            if answer in ("a", "approve"):
+                try:
+                    replaced = store.approve(now)
+                except StoreError as err:
+                    say(f"Not approved: {inline(str(err), 400)}")
+                    continue
+                approved += 1
+                say(f"Approved {_id(now)}." + (f" Retired {', '.join(_id(x) for x in replaced)}." if replaced else ""))
+            else:
+                store.reject(now, reason)
+                rejected += 1
+                say(f"Rejected {_id(now)}.")
         i += 1
     say()
     say(f"Approved {approved}, rejected {rejected}, {len(store.inbox)} still waiting.")
     if approved:
-        _after_change(store, args)
+        with store.locked():
+            store.load()
+            _after_change(store, args)
     return EXIT_OK
+
+
+def _ids_or(args: argparse.Namespace, flag: str, what: str) -> None:
+    """A command takes ids, or a flag that stands for all of them: never both, never neither."""
+    if getattr(args, flag) and args.ids:
+        raise StoreError(f"give ids or --{flag}, not both: --{flag} already means {what}")
+    if not (getattr(args, flag) or args.ids):
+        raise StoreError(
+            f"name the {'memories' if flag == 'expired' else 'proposals'} to {args.command}, or pass --{flag}"
+        )
 
 
 def cmd_approve(args: argparse.Namespace) -> int:
     store = open_store(args)
-    if args.all:
-        targets = list(store.inbox)
-    elif args.ids:
-        targets = _resolve(store, args.ids)  # also an entry in entries/ whose text has no approval on record
-    else:
-        raise StoreError("name the proposals to approve, or pass --all")
+    _ids_or(args, "all", "every proposal in the inbox")
     done = failed = 0
-    for e in targets:
-        try:
-            replaced = store.approve(e, allow_flagged=args.allow_flagged)
-        except StoreError as err:
-            failed += 1
-            say(f"  skipped  {inline(str(err), 400)}")
-            continue
-        done += 1
-        retired = f"  (retired {', '.join(_id(x) for x in replaced)})" if replaced else ""
-        say(f"  approved {_id(e)}  {e.title}{retired}")
-    say(f"Approved {done} as {store.me}." + (f" {failed} could not be approved." if failed else ""))
-    if done:
-        _after_change(store, args)
+    with store.locked():
+        store.load()  # as the last command to change the store left it
+        # By id, this is also an entry in entries/ whose text has no approval on record.
+        targets = list(store.inbox) if args.all else _resolve(store, args.ids)
+        for e in targets:
+            try:
+                replaced = store.approve(e, allow_flagged=args.allow_flagged)
+            except StoreError as err:
+                failed += 1
+                say(f"  skipped  {inline(str(err), 400)}")
+                continue
+            done += 1
+            retired = f"  (retired {', '.join(_id(x) for x in replaced)})" if replaced else ""
+            say(f"  approved {_id(e)}  {e.title}{retired}")
+        say(f"Approved {done} as {store.me}." + (f" {failed} could not be approved." if failed else ""))
+        if done:
+            _after_change(store, args)
     return EXIT_FINDINGS if failed else EXIT_OK
 
 
 def cmd_reject(args: argparse.Namespace) -> int:
     store = open_store(args)
-    if not (args.all or args.ids):
-        raise StoreError("name the proposals to reject, or pass --all")
-    targets = list(store.inbox) if args.all else _resolve(store, args.ids)
-    for e in targets:
-        store.reject(e, args.reason)
-        say(f"  rejected {_id(e)}  {e.title}")
+    _ids_or(args, "all", "every proposal in the inbox")
+    with store.locked():
+        store.load()
+        targets = list(store.inbox) if args.all else _resolve(store, args.ids)
+        for e in targets:
+            store.reject(e, args.reason)
+            say(f"  rejected {_id(e)}  {e.title}")
     say(f"Rejected {len(targets)}. The same text will not be proposed again.")
     return EXIT_OK
 
 
 def cmd_retire(args: argparse.Namespace) -> int:
     store = open_store(args)
-    if args.expired:
-        targets = [e for e in store.approved if e.expired(today())]
-    elif args.ids:
-        targets = _resolve(store, args.ids)
-    else:
-        raise StoreError("name the memories to retire, or pass --expired")
-    for e in targets:
-        store.retire(e, args.reason or ("expired" if args.expired else ""))
-        say(f"  retired  {_id(e)}  {e.title}")
-    say(f"Retired {len(targets)}.")
-    if targets:
-        _after_change(store, args)
+    _ids_or(args, "expired", "every memory past its expiry date")
+    with store.locked():
+        store.load()
+        if args.expired:
+            targets = [e for e in store.approved if e.expired(today())]
+        else:
+            targets = _resolve(store, args.ids)
+        for e in targets:
+            store.retire(e, args.reason or ("expired" if args.expired else ""))
+            say(f"  retired  {_id(e)}  {e.title}")
+        say(f"Retired {len(targets)}.")
+        if targets:
+            _after_change(store, args)
     return EXIT_OK
 
 
 def cmd_renew(args: argparse.Namespace) -> int:
     store = open_store(args)
     when = expiry(args.expires)
-    for e in _resolve(store, args.ids):
-        store.renew(e, when)
-        say(f"  {_id(e)} now " + (f"expires {when}" if when else "never expires"))
+    with store.locked():
+        store.load()
+        for e in _resolve(store, args.ids):
+            store.renew(e, when)
+            say(f"  {_id(e)} now " + (f"expires {when}" if when else "never expires"))
     return EXIT_OK
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
     store = open_store(args)
+    if not args.check:
+        with store.locked():
+            store.load()  # as the last command to change the store left it
+            return _sync(store)
     changes = render.status(store)
     todo = [c for c in changes if c.action != "ok"]
-    if args.check:
-        for c in todo:
-            what = {"create": "missing", "update": "out of date", "remove": "should be cleared"}[c.action]
-            say(f"  {what:<18} {visible(c.path, 200)}")
-        if todo:
-            say(f"{len(todo)} agent file(s) do not match the store. Run 'memscan sync'.")
-            return EXIT_FINDINGS
-        say(f"All {len(changes)} agent file(s) match the store.")
-        return EXIT_OK
+    for c in todo:
+        what = {"create": "missing", "update": "out of date", "remove": "should be cleared"}[c.action]
+        say(f"  {what:<18} {visible(c.path, 200)}")
+    if todo:
+        say(f"{len(todo)} agent file(s) do not match the store. Run 'memscan sync'.")
+        return EXIT_FINDINGS
+    say(f"All {len(changes)} agent file(s) match the store.")
+    return EXIT_OK
+
+
+def _sync(store: Store) -> int:
+    changes = render.status(store)
     n = do_sync(store)
     entries = len(store.renderable())
     agents = ", ".join(store.settings.agents) or "no agents"
@@ -663,6 +741,8 @@ def _audit_export(path: Path) -> tuple[health.Report, str]:
             where=c.origin,
             created=c.created,
             provenance=bool(c.external_id or c.created),
+            # Every item of an export comes from the one file, so a report line says which item it means.
+            label=f"{c.origin} #{n}" + (f" ({c.external_id})" if c.external_id else ""),
         )
         for n, c in enumerate(candidates, 1)
     ]
@@ -763,14 +843,27 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if args.team:
         from .memory import teamclient  # noqa: PLC0415  (the network client is only needed here)
 
-        client = teamclient.Client.from_config(config.load(None, cwd=store.root).team)
+        team = config.load(None, cwd=store.root).team
+        try:
+            client = teamclient.Client.from_config(team)
+        except StoreError as e:
+            if not (team.url and team.repo) or teamclient.load_token(team.url)[0]:
+                raise  # not connected, or a token that may not be sent there: a setup to fix, not to hide
+            # No sign-in on this machine must not cost the agent its memory: search and context still
+            # work, and proposals wait in the repository's own inbox, from where the next push takes
+            # them to the server.
+            print(
+                f"memscan: {inline(str(e), 300)}. Proposals are kept in this repository's inbox instead.",
+                file=sys.stderr,
+            )
+        else:
 
-        def send(outcome: Outcome) -> dict[str, Any]:
-            item = teamclient.proposal(outcome)
-            return teamclient.send_proposals(client, [item])[0] if item else {"outcome": "blocked"}
+            def send(outcome: Outcome) -> dict[str, Any]:
+                item = teamclient.proposal(outcome)
+                return teamclient.send_proposals(client, [item])[0] if item else {"outcome": "blocked"}
 
-        forward = send
-    where = "; proposals go to the Team server" if args.team else ""
+            forward = send
+    where = "; proposals go to the Team server" if forward is not None else ""
     print(f"memscan: serving memory for {store.root.name} over MCP (stdio){where}", file=sys.stderr)
     Server(store, forward).serve()
     return EXIT_OK
@@ -789,7 +882,7 @@ def cmd_export(args: argparse.Namespace) -> int:
     store = open_store(args)
     entries = store.renderable()
     if args.format == "markdown":
-        out = render.markdown(entries) if entries else "# Team memory\n"
+        out = capture.export_markdown(render.markdown(entries) if entries else "# Team memory\n", today().isoformat())
     else:
         payload = {
             "format": "memscan-memory",
@@ -807,13 +900,19 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 def cmd_pull(args: argparse.Namespace) -> int:
     store = open_store(args)
-    if not store.settings.sources:
+    if not store.settings.sources and not sources.leftovers(store):
         say("No shared sources are configured. Add a [[memory.source]] table to .memscan.toml.")
         return EXIT_OK
+    # With no source configured there may still be shared memory from one that was: pull takes it out.
     for note in sources.pull(store, set(args.names) or None):
         say(f"  {visible(note, 300)}")
-    n = do_sync(store, quiet=True)
-    say(f"Shared memory is pinned in .memory/sources.lock. Synced {n} agent file(s).")
+    with store.locked():
+        store.load()
+        n = do_sync(store, quiet=True)
+    if store.settings.sources:
+        say(f"Shared memory is pinned in .memory/sources.lock. Synced {n} agent file(s).")
+    else:
+        say(f"No shared sources are configured any more. Synced {n} agent file(s).")
     return EXIT_OK
 
 
@@ -824,12 +923,15 @@ def cmd_status(args: argparse.Namespace) -> int:
         return EXIT_OK
     report = view.health_report(store)
     sync = view.sync_state(store)
-    scoped = sum(1 for e in store.approved if e.paths)
+    # Approved means approved: a file in entries/ that is broken or has no approval on record is counted
+    # on the 'problems' line, not here.
+    in_effect = [e for e in store.approved if not e.problems and store.is_approved(e)]
+    scoped = sum(1 for e in in_effect if e.paths)
     unapproved = sum(1 for e in store.approved if not e.problems and not store.is_approved(e))
     invalid = sum(1 for e in (*store.approved, *store.inbox, *store.shared) if e.problems)
     say(f"Memory store for {store.root.name}")
     say()
-    line = f"  approved  {len(store.approved)} memories ({scoped} path-scoped)"
+    line = f"  approved  {len(in_effect)} memories ({scoped} path-scoped)"
     say(line + (f", {len(store.shared)} shared" if store.shared else ""))
     oldest = min((e.created for e in store.inbox if e.created), default="")
     say(f"  inbox     {len(store.inbox)} waiting for review" + (f" (oldest from {oldest})" if oldest else ""))
@@ -853,8 +955,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         say(f"  sync      {len(sync['changes'])} agent file(s) out of date")
     totals = render.budgets(store)
-    usage = ", ".join(f"{agent} ~{tokens}" for agent, tokens in totals.items()) or "no agents configured"
-    say(f"  loaded    {usage} tokens (budget {store.settings.budget})")
+    usage = ", ".join(f"{agent} ~{tokens}" for agent, tokens in totals.items())
+    if usage:
+        say(f"  loaded    {usage} tokens (budget {store.settings.budget})")
+    else:
+        say("  loaded    nothing: no agents are configured ([memory] agents)")
     if invalid or unapproved:
         say(f"  problems  {invalid} invalid, {unapproved} in entries/ without approval")
     for w in store.warnings:
@@ -864,6 +969,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         say("Next: 'memscan' lists what is wrong with each entry.")
     elif store.inbox:
         say("Next: 'memscan review' (terminal) or 'memscan console' (browser).")
+    elif sync["error"]:
+        say("Next: fix what stops the sync check (the 'sync' line above), then run 'memscan sync'.")
     elif not sync["in_sync"]:
         say("Next: 'memscan sync'.")
     elif not store.approved:

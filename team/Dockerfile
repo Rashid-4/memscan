@@ -2,7 +2,8 @@
 #   docker build -f team/Dockerfile -t memscan-team .
 #   docker run -p 127.0.0.1:8770:8770 -v memscan-team-data:/data \
 #     -v "$PWD/team.toml:/etc/memscan-team/team.toml:ro" memscan-team
-# In team.toml set host = "0.0.0.0" and data = "/data", and put a TLS-terminating proxy in front.
+# In team.toml set host = "0.0.0.0" and data = "/data", leave port at 8770 (the health check below asks
+# there), and put a TLS-terminating proxy in front. `docker stop` sends SIGTERM, which stops it cleanly.
 FROM python:3.13-slim AS build
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./

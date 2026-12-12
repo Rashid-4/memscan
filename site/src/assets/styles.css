@@ -4977,6 +4977,45 @@ main.is-page {
   color: var(--ink-soft);
 }
 
+/* Command reference: the same list as the rules, with each command's usage line and its options. */
+
+.prose .usage {
+  margin-top: 12px;
+}
+
+.prose .usage code {
+  display: block;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--term-bg);
+  color: var(--term-text);
+  font-size: var(--t-mini);
+  line-height: 1.7;
+}
+
+.prose .cmd-options {
+  margin-top: 6px;
+}
+
+.prose .cmd-options td {
+  padding-block: 8px;
+  font-size: 0.9375rem;
+}
+
+.prose .cmd-options tr:last-child td {
+  border-bottom: 0;
+}
+
+.prose .cmd-options td:first-child {
+  width: 38%;
+  white-space: normal;
+}
+
+.prose .cmd-options td:first-child code {
+  overflow-wrap: anywhere;
+}
+
 /* Privacy */
 
 .page {

@@ -1,10 +1,14 @@
 """The website build and the early-access API server."""
 
+import contextlib
 import gzip
+import html
 import http.client
+import io
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,6 +17,7 @@ import unittest
 from pathlib import Path
 
 import helpers
+from memscan import cli
 from memscan.catalog import RULES
 
 helpers.needs("site", "build.py")
@@ -42,6 +47,7 @@ class SiteBuildTests(unittest.TestCase):
             "index.html",
             "docs/index.html",
             "rules/index.html",
+            "commands/index.html",
             "privacy/index.html",
             "404.html",
             "robots.txt",
@@ -67,6 +73,21 @@ class SiteBuildTests(unittest.TestCase):
         page = self.page("rules/index.html")
         for rule_id in RULES:
             self.assertIn(f'id="{rule_id}"', page)
+
+    def test_commands_page_lists_every_command_and_option(self):
+        # The page is generated from the argument parser, so a new command or flag is documented by existing.
+        page = html.unescape(self.page("commands/index.html"))
+        commands = build._subcommands(cli.build_parser())
+        self.assertGreater(len(commands), 20)
+        for name, (_, parser) in commands.items():
+            nested = build._subcommands(parser)
+            for full, sub in [(f"{name} {child}", p) for child, (_, p) in nested.items()] or [(name, parser)]:
+                with self.subTest(command=full):
+                    self.assertIn(f'id="cmd-{full.replace(" ", "-")}"', page)
+                    for action in sub._actions:
+                        for flag in action.option_strings:
+                            if flag not in ("-h", "--help"):
+                                self.assertIn(flag, page, f"{full} {flag}")
 
     def test_examples_on_the_home_page_are_real_scanner_output(self):
         page = self.page("index.html")
@@ -241,6 +262,85 @@ class ServerTests(unittest.TestCase):
         limiter = server.RateLimiter(limit=3, window=60)
         self.assertEqual([limiter.allow("1.2.3.4") for _ in range(4)], [True, True, True, False])
         self.assertTrue(limiter.allow("5.6.7.8"))
+
+    def test_rate_limit_keys_on_the_entry_the_proxy_added(self):
+        # Behind a proxy the client controls every X-Forwarded-For entry but the last, so the first one
+        # must not decide who is being limited.
+        srv = server.make_server("127.0.0.1", 0, self.dist, self.tmp / "proxy.sqlite3", trust_proxy=True)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            srv.RequestHandlerClass.limiter = server.RateLimiter(limit=1)
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+            statuses = []
+            for made_up in ("1.1.1.1", "2.2.2.2"):
+                headers = {"Content-Type": "application/json", "X-Forwarded-For": f"{made_up}, 203.0.113.9"}
+                conn.request("POST", "/api/waitlist", body=json.dumps({"email": "a@b.example"}), headers=headers)
+                resp = conn.getresponse()
+                resp.read()
+                statuses.append(resp.status)
+            self.assertEqual(statuses, [201, 429])
+            # Something that is not an address falls back to the connection's own.
+            srv.RequestHandlerClass.limiter = server.RateLimiter(limit=1)
+            for junk in ("not-an-address", "also, not"):
+                headers = {"Content-Type": "application/json", "X-Forwarded-For": junk}
+                conn.request("POST", "/api/waitlist", body=json.dumps({"email": "c@d.example"}), headers=headers)
+                resp = conn.getresponse()
+                resp.read()
+                statuses.append(resp.status)
+            self.assertEqual(statuses[2:], [201, 429])
+            conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            srv.RequestHandlerClass.store.close()
+
+    def test_a_signup_can_be_deleted_on_request(self):
+        db = self.tmp / "delete.sqlite3"
+        store = server.Store(db)
+        store.add({"email": "leaver@example.com", "company": "", "team_size": "", "tools": []})
+        store.add({"email": "stays@example.com", "company": "", "team_size": "", "tools": []})
+        store.close()
+
+        def run(*argv):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                return server.main([*argv, "--db", str(db)]), out.getvalue() + err.getvalue()
+
+        self.assertEqual(run("delete", "Leaver@Example.com")[0], 0)
+        self.assertEqual([r[0] for r in stored_rows(db)], ["stays@example.com"])
+        self.assertEqual(run("delete", "leaver@example.com")[0], 1)
+        code, said = run("delete")
+        self.assertEqual(code, 2)
+        self.assertIn("needs the email address", said)
+
+
+class ContainerBuildTests(unittest.TestCase):
+    def test_the_dockerfile_copies_everything_the_build_reads(self):
+        # The image builds the site from the paths its Dockerfile copies and nothing else. Do the same
+        # here, so a file the build starts to read cannot be forgotten in the Dockerfile.
+        repo = SITE.parent
+        lines = (SITE / "Dockerfile").read_text(encoding="utf-8").splitlines()
+        stage = lines[: next(i for i, line in enumerate(lines) if line.startswith("FROM ") and i > 6)]
+        copied = [line.split()[1] for line in stage if line.startswith("COPY ")]
+        self.assertIn("site", copied)
+        with tempfile.TemporaryDirectory(prefix="memscan-image-test-") as tmp:
+            for name in copied:
+                source = repo / name
+                if source.is_dir():
+                    ignore = shutil.ignore_patterns("dist", ".cache", "__pycache__", "*.sqlite3*")
+                    shutil.copytree(source, Path(tmp) / name, ignore=ignore)
+                else:
+                    shutil.copy2(source, Path(tmp) / name)
+            done = subprocess.run(
+                [sys.executable, "-P", "site/build.py", "--no-runtime", "--out", str(Path(tmp) / "out")],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                timeout=300,
+                check=False,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr[-800:])
+            self.assertTrue((Path(tmp) / "out" / "index.html").is_file())
 
 
 class SiteSourceHygiene(unittest.TestCase):

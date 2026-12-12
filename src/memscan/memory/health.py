@@ -139,6 +139,7 @@ class Item:
     created: str = ""
     expires: str = ""
     provenance: bool = True  # do we know who or what wrote it?
+    label: str = ""  # what to call it in a line of the text report, when the file alone does not tell
 
 
 @dataclass
@@ -486,7 +487,8 @@ def render_text(report: Report, subject: str) -> str:
     if report.issues:
         lines.append("")
         for issue in report.issues[:200]:
-            where = f"{visible(issue.item.where, 80)}: " if issue.item.where else ""
+            name = issue.item.label or issue.item.where
+            where = f"{visible(name, 80)}: " if name else ""
             lines.append(f"  {issue.severity.label.upper():<7} {issue.rule}  {where}{visible(issue.message, 300)}")
         if len(report.issues) > 200:
             lines.append(f"  ...and {len(report.issues) - 200} more")

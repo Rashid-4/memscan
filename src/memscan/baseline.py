@@ -57,13 +57,17 @@ MAX_BASELINE_BYTES = 5 * 1024 * 1024
 def load(path: Path) -> dict[str, Any]:
     """Load a baseline. It may come from the branch under test, so it is read with the same limits as scanned
     files: no symlinks out of the working directory, regular files only, 5 MB at most."""
-    raw = read_regular_file(path, MAX_BASELINE_BYTES, confine_to=Path.cwd())
+    return parse(read_regular_file(path, MAX_BASELINE_BYTES, confine_to=Path.cwd()), str(path))
+
+
+def parse(raw: bytes, name: str) -> dict[str, Any]:
+    """A baseline from its bytes, wherever they were read from: a file, or a git commit (--config-ref)."""
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, RecursionError) as e:
-        raise ValueError(f"{path} is not valid JSON") from e
+        raise ValueError(f"{name} is not valid JSON") from e
     if not isinstance(data, dict) or data.get("version") != FORMAT_VERSION:
-        raise ValueError(f"{path} is not a memscan v{FORMAT_VERSION} baseline")
+        raise ValueError(f"{name} is not a memscan v{FORMAT_VERSION} baseline")
     return data
 
 

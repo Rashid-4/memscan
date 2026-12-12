@@ -68,7 +68,9 @@ class Api:
 
     def act(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
         """Run one action and return the new state. Raises StoreError with a message for the user."""
-        with self.lock:
+        # The store's own lock as well as the console's: a command in a terminal may be changing the store
+        # at this moment. It is taken before the store is read, so the action sees what that command left.
+        with self.lock, self.store.locked():
             store = self.store
             store.load()
             if action == "sync":
@@ -293,9 +295,11 @@ def run(store: Store, *, port: int = 0, open_browser: bool = True) -> int:
         print(f"memscan: cannot listen on port {port}: {e.strerror or e}", file=sys.stderr)
         return EXIT_ERROR
     url = f"http://127.0.0.1:{server.server_address[1]}/#t={token}"
+    # Flushed: the address holds the session token, and when the output is a pipe or a file it would
+    # otherwise sit in a buffer until the console stops.
     print(f"memscan console for {store.root.name}")
     print(f"  {url}")
-    print("  It listens on this machine only. Press Ctrl-C to stop.")
+    print("  It listens on this machine only. Press Ctrl-C to stop.", flush=True)
     if open_browser:
         threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
     try:

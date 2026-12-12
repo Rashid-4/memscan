@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import difflib
 import json
 import os
 import sys
@@ -17,9 +18,11 @@ from .cliutil import err as _err
 from .cliutil import silence_stdout as _silence_stdout
 from .cliutil import warn as _warn
 from .cliutil import write as _write
+from .detectors import hidden
 from .discovery import atomic_write, discover
 from .engine import scan_files, sort_findings
-from .memory.store import Store, StoreError
+from .memory import gitutil, render
+from .memory.store import ENTRIES, SHARED, STORE_DIR, Store, StoreError, find_root
 from .models import AgentFile, Finding, Severity
 from .textutil import visible
 
@@ -31,6 +34,16 @@ def _severity(value: str) -> Severity | None:
         return config.parse_level(value, "severity")
     except config.ConfigError as e:
         raise argparse.ArgumentTypeError(str(e).replace("severity: ", "")) from None
+
+
+def _seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = 0.0
+    if not 0 < seconds < float("inf"):
+        raise argparse.ArgumentTypeError(f"expected a number of seconds above 0, not {value!r}")
+    return seconds
 
 
 def _rule_ids(value: str) -> frozenset[str]:
@@ -66,7 +79,18 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
         metavar="FILE",
         help=f"config file (default: ./{config.CONFIG_NAME} or [tool.memscan] in ./pyproject.toml)",
     )
-    p.add_argument("--no-config", action="store_true", help="ignore any config file and use the defaults")
+    p.add_argument(
+        "--no-config",
+        action="store_true",
+        help="ignore any config file and use the defaults for everything, [memory] included "
+        "(which agents memory is written for, second-reviewer, block-on)",
+    )
+    p.add_argument(
+        "--config-ref",
+        metavar="REF",
+        help="read the config, and for a scan the baseline, from this git commit instead of the working "
+        "tree, e.g. origin/main, so a branch cannot weaken its own check (not with --config or --no-config)",
+    )
 
 
 def _add_report_args(p: argparse.ArgumentParser) -> None:
@@ -150,7 +174,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     rules = sub.add_parser("rules", help="describe rules and how to fix their findings")
     rules.add_argument("ids", nargs="*", metavar="RULE", help="rule IDs to show (default: all)")
-    rules.add_argument("--format", choices=("text", "json"), default="text")
+    rules.add_argument("--format", choices=("text", "json"), default="text", help="output format (default: text)")
     rules.set_defaults(func=cmd_rules)
 
     live = sub.add_parser(
@@ -165,11 +189,11 @@ def build_parser() -> argparse.ArgumentParser:
     live.add_argument("--yes", action="store_true", help="start the servers without asking")
     live.add_argument("--list", action="store_true", help="show which servers would be started, then exit")
     live.add_argument("--server", action="append", default=[], metavar="NAME", help="only these servers (repeatable)")
-    live.add_argument("--timeout", type=float, default=20.0, metavar="SECONDS", help="per server (default: 20)")
+    live.add_argument("--timeout", type=_seconds, default=20.0, metavar="SECONDS", help="per server (default: 20)")
     live.add_argument("--jobs", type=int, default=4, metavar="N", help="servers inspected at once (default: 4)")
     live.add_argument(
         "--lock",
-        default=inspect_mcp.LOCK_NAME,
+        default=None,
         metavar="FILE",
         help=f"tool lock file to compare against (default: {inspect_mcp.LOCK_NAME} if it exists)",
     )
@@ -201,7 +225,12 @@ def _use_color(args: argparse.Namespace) -> bool:
 
 
 def _load_config(args: argparse.Namespace) -> config.Config:
-    cfg = config.Config() if args.no_config else config.load(args.config)
+    if args.config_ref:
+        if args.config or args.no_config:
+            raise config.ConfigError("--config-ref cannot be used together with --config or --no-config")
+        cfg = config.load_at(config.at_ref(args.config_ref))
+    else:
+        cfg = config.Config() if args.no_config else config.load(args.config)
     cfg.include = cfg.include + args.include
     cfg.exclude = cfg.exclude + args.exclude
     for ids in getattr(args, "disable", []):
@@ -228,6 +257,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
             home=args.home,
             use_baseline=not args.no_baseline,
             own_config=not (args.no_config or args.config),
+            explicit_baseline=hasattr(args, "baseline"),
         )
     except pipeline.BaselineError as e:
         _err(str(e))
@@ -248,6 +278,7 @@ def _emit(
     baseline_name: str | None = None,
     headline: str | None = None,
     notes: list[str] | None = None,
+    uninspected: int = 0,
 ) -> int:
     """Apply config, render every requested format and return the exit code."""
     findings, ignored = config.apply(cfg, findings)
@@ -266,6 +297,7 @@ def _emit(
         config=cfg,
         headline=headline,
         notes=notes or [],
+        uninspected=uninspected,
     )
 
     if args.format == "json":
@@ -283,20 +315,35 @@ def _emit(
         _write(args.json_file, report.render_json(ctx))
     if args.markdown:
         _write(args.markdown, report.render_markdown(ctx), append=True)
-    return EXIT_FINDINGS if failing else EXIT_OK
+    return EXIT_FINDINGS if failing or uninspected else EXIT_OK
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
     cfg = _load_config(args)
     files, warnings = _discover(args, cfg)
     targets = inspect_mcp.targets_from(files)
+    where = ", ".join(args.paths) + (" and your home directory" if args.home else "")
     if args.server:
+        known = {name for t in targets for name in (t.name, t.name.split(" (", 1)[0])}
+        unknown = sorted(set(args.server) - known)
+        if unknown:
+            # A name that matches nothing would otherwise inspect nothing and look like a pass.
+            names = ", ".join(sorted({t.name for t in targets})) or "none"
+            _err(
+                f"no MCP server named {', '.join(repr(visible(n, 60)) for n in unknown)} is configured under "
+                f"{visible(where, 200)} (configured: {visible(names, 300)})"
+            )
+            return EXIT_ERROR
         wanted = set(args.server)
         targets = [t for t in targets if t.name in wanted or t.name.split(" (", 1)[0] in wanted]
     if not targets:
-        where = ", ".join(args.paths) + (" and your home directory" if args.home else "")
-        print(f"No MCP servers configured under {visible(where, 200)}.", file=sys.stderr)
+        print(f"No MCP servers are configured under: {visible(where, 200)}", file=sys.stderr)
         return EXIT_OK
+    lock_path = Path(args.lock or inspect_mcp.LOCK_NAME)
+    if args.lock and not (args.update_lock or args.no_lock or lock_path.exists()):
+        # Named on the command line, so its absence is a mistake, as with --baseline FILE.
+        _err(f"lock file not found: {lock_path}")
+        return EXIT_ERROR
 
     print(
         report.safe_lines(f"memscan will start {len(targets)} MCP server(s) to read what they publish:"),
@@ -335,7 +382,6 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         if insp.error:
             warnings.append(f"MCP server '{insp.target.name}' ({insp.target.config}) was not inspected: {insp.error}")
 
-    lock_path = Path(args.lock)
     if args.update_lock:
         data = inspect_mcp.build_lock(inspections)
         if lock_path.exists():  # keep pins for servers that weren't inspected this time
@@ -358,11 +404,35 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     reached = sum(1 for i in inspections if not i.error)
     items = sum(len(i.items) for i in inspections)
     headline = f"inspected {reached} of {len(inspections)} MCP server(s), {items} published item(s)"
-    return _emit(args, cfg, [], sort_findings(findings), warnings, headline=headline, notes=notes)
+    # A server that could not be read may publish anything: the run is not a pass, whatever --fail-on says.
+    missed = len(inspections) - reached
+    return _emit(args, cfg, [], sort_findings(findings), warnings, headline=headline, notes=notes, uninspected=missed)
 
 
 def inspect_mcp_write(path: Path, data: dict[str, Any]) -> None:
     atomic_write(path, json.dumps(data, indent=2, ensure_ascii=True) + "\n")
+
+
+def _left_alone(f: AgentFile) -> str | None:
+    """Why `fix` does not rewrite a file, or None if it may. Approved memory and the files `memscan sync`
+    writes from it are changed through the store: rewriting them here would take the approval away, or
+    leave an agent file that no longer matches what was approved."""
+    parts = f.path.parts
+    if STORE_DIR in parts:
+        inside = parts[parts.index(STORE_DIR) + 1 :]
+        if inside[:1] == (ENTRIES,) and len(inside) > 1:
+            return (
+                "it is approved memory, and changing its text would take the approval away. Edit the entry, "
+                "run 'memscan approve' on it again, then 'memscan sync'"
+            )
+        if inside[:1] == (SHARED,) and len(inside) > 1:
+            return "it is pinned from another repository. Fix it there, then run 'memscan pull'"
+    if f.path.name.startswith(render.OWNED_PREFIX) and render.NOTICE in f.text:
+        return (
+            "'memscan sync' writes it from approved memory. Fix the entry it comes from, approve that again, "
+            "then run 'memscan sync'"
+        )
+    return None
 
 
 def cmd_fix(args: argparse.Namespace) -> int:
@@ -370,12 +440,27 @@ def cmd_fix(args: argparse.Namespace) -> int:
     files, warnings = _discover(args, cfg)
     for w in warnings:
         _warn(w)
-    changed = 0
+    changed = left = 0
     for f in files:
+        why = _left_alone(f)
+        if why is not None:
+            if hidden.removals(f.text):
+                left += 1
+                print(report.safe_lines(f"{visible(f.display, 200)}: left alone: {why}."))
+            continue
         plan = fix.plan(f)
         if plan.skipped:
             _warn(f"{plan.path}: {plan.skipped}")
             continue
+        if plan.kept:
+            left += 1
+            print(
+                report.safe_lines(
+                    f"{visible(plan.path, 200)}: {plan.kept} hidden character(s) inside the memory block were left "
+                    "alone: 'memscan sync' writes that block from approved memory. Fix the entry they come from, "
+                    "approve it again, then run 'memscan sync'."
+                )
+            )
         if not plan.changed:
             continue
         changed += 1
@@ -388,7 +473,7 @@ def cmd_fix(args: argparse.Namespace) -> int:
                 return EXIT_ERROR
         print(report.safe_lines(f"{visible(plan.path, 200)}: {verb} {plan.describe()}"))
     if not changed:
-        print("No hidden characters to remove.")
+        print("Nothing was changed." if left else "No hidden characters to remove.")
         return EXIT_OK
     if args.dry_run:
         print(f"{changed} file(s) would change. Run 'memscan fix' to apply.")
@@ -432,7 +517,7 @@ _WORKFLOW_TEMPLATE = """name: memscan
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: ["__BRANCH__"]
 permissions:
   contents: read
 jobs:
@@ -447,13 +532,31 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - run: python -m pip install memscan-cli=={version}
+      - run: python -m pip install memscan-cli==__VERSION__
       # Hostile content, a bypassed review and agent files that drifted from the store all fail here.
       - run: memscan --format github --markdown "$GITHUB_STEP_SUMMARY"
-      - run: memscan test
-      - if: github.event_name == 'pull_request'
+      # The next two steps also run when the scan found something, so one run reports everything.
+      # A step that failed still fails the job.
+      - if: ${{ !cancelled() }}
+        run: memscan test
+      - if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         run: memscan diff --base "origin/$GITHUB_BASE_REF" --markdown "$GITHUB_STEP_SUMMARY"
 """
+
+
+def workflow_text(root: Path) -> str:
+    """The workflow `init` writes. It runs on pushes to the repository's default branch, worked out the
+    way `memscan team init` does it, not on a branch name taken for granted."""
+    return _WORKFLOW_TEMPLATE.replace("__BRANCH__", gitutil.default_branch(root)).replace("__VERSION__", __version__)
+
+
+def _git_top(root: Path) -> Path | None:
+    """The directory at or above root that holds .git, or None when root is not in a git repository.
+    Found by looking, so it works where git is not installed."""
+    for candidate in (root, *list(root.parents)[:40]):
+        if os.path.lexists(candidate / ".git"):
+            return candidate
+    return None
 
 
 def detect_agents(root: Path) -> list[str]:
@@ -469,10 +572,17 @@ def detect_agents(root: Path) -> list[str]:
 def cmd_init(args: argparse.Namespace) -> int:
     root = Path.cwd()
     agents = detect_agents(root)
-    planned = [(Path(config.CONFIG_NAME), _CONFIG_TEMPLATE.format(agents=", ".join(f'"{a}"' for a in agents)))]
-    if not args.no_workflow:
-        planned.append((Path(".github/workflows/memscan.yml"), _WORKFLOW_TEMPLATE.format(version=__version__)))
-    kept_config = False
+    top = _git_top(root)
+    below_top = top is not None and top != root
+    # A repository that keeps its memscan config in pyproject.toml keeps it there: a new .memscan.toml would
+    # take over and silently replace every setting in that table with a default.
+    in_pyproject = config.pyproject_table(root) if not (root / config.CONFIG_NAME).exists() else None
+    planned: list[tuple[Path, str]] = []
+    if in_pyproject is None:
+        planned.append((Path(config.CONFIG_NAME), _CONFIG_TEMPLATE.format(agents=", ".join(f'"{a}"' for a in agents))))
+    if not args.no_workflow and not below_top:
+        planned.append((Path(".github/workflows/memscan.yml"), workflow_text(root)))
+    kept_config = in_pyproject is not None
     here = root.resolve()
     for path, _ in planned:
         parent = (root / path).parent.resolve()
@@ -487,25 +597,63 @@ def cmd_init(args: argparse.Namespace) -> int:
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(path, content)
         print(f"wrote    {path}")
+    if in_pyproject is not None:
+        print("kept     pyproject.toml ([tool.memscan] is this repository's config; no .memscan.toml was written)")
+    if not args.no_workflow and below_top and top is not None:
+        print(
+            report.safe_lines(
+                "skipped  .github/workflows/memscan.yml: this is not the top of the git repository "
+                f"({visible(str(top), 200)}), and GitHub only runs workflows kept there. "
+                "Add the memscan steps to a workflow at the top."
+            )
+        )
     for made in Store.create(root):
         print(f"wrote    {made}")
     print()
+    if top is None:
+        print("This is not a git repository yet. Run 'git init': memory is reviewed in commits and pull requests.")
+    elif below_top and find_root(root.parent) is not None:
+        print(
+            "A memory store above this directory covered it until now. The new store takes over for everything "
+            f"under {visible(root.name, 100)}/; the one above still covers the rest."
+        )
     files, _warnings = discover(["."])
     result = scan_files(files)
     counts = report.summary_counts(result.findings)
     found = ", ".join(f"{n} {k}" for k, n in counts.items() if n) or "no findings"
     print(f"First scan: {len(files)} agent file(s), {found}.")
-    print(f"Memory will be written for: {', '.join(agents)}.", end="")
+    if kept_config:
+        # Say what the config that is in force says, not what a new one would have said.
+        with contextlib.suppress(config.ConfigError):
+            agents = list(config.load(None, cwd=root).memory.agents)
+    print(f"Memory will be written for: {', '.join(agents) or 'no agents'}.", end="")
     print(" Edit [memory] agents in .memscan.toml to change that." if not kept_config else "")
-    if kept_config and "[memory]" not in Path(config.CONFIG_NAME).read_text(encoding="utf-8", errors="replace"):
+    if in_pyproject is not None and "memory" not in in_pyproject:
+        print("To choose the agents, add this table to pyproject.toml (these are the values in use now):")
+        print("  [tool.memscan.memory]")
+        quoted = ", ".join(f'"{a}"' for a in agents)
+        print(f"  agents = [{quoted}]")
+        print("  budget = 2500")
+    elif (
+        in_pyproject is None
+        and kept_config
+        and "[memory]" not in Path(config.CONFIG_NAME).read_text(encoding="utf-8", errors="replace")
+    ):
         print("Your existing config has no [memory] table; the defaults (agents-md, claude) apply until you add one.")
     print("Next:")
     print("  1. Collect what your agents already learned with 'memscan capture', or add one with 'memscan add TEXT'.")
     print("  2. Review proposals: 'memscan review' in the terminal or 'memscan console' in a browser.")
     print("  3. Commit .memory/ and the agent files 'memscan sync' wrote. CI then checks every change.")
+    step = 4
     if result.findings:
         print("  4. Run 'memscan' and review each finding. 'memscan fix' removes hidden characters safely.")
-    print("  Protect the gate: add .memory/, .memscan.toml and .memscan-baseline.json to CODEOWNERS.")
+        step = 5
+    print(
+        f"  {step}. Run 'memscan baseline' to record the current agent files and MCP servers as reviewed. "
+        "Later scans then report an MCP server that changed."
+    )
+    kept_in = "pyproject.toml" if in_pyproject is not None else config.CONFIG_NAME
+    print(f"  Protect the gate: add .memory/, {kept_in} and .memscan-baseline.json to CODEOWNERS.")
     if any(f.kind == "mcp-config" for f in files):
         print("  Check what your MCP servers publish: 'memscan mcp', then 'memscan mcp --update-lock' to pin it.")
     return EXIT_OK
@@ -573,6 +721,20 @@ def cmd_files(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _missing_path(args: argparse.Namespace) -> str | None:
+    """What to say when a path given to scan, baseline, mcp, fix or files is not there, or None. Scanning
+    nothing and reporting a pass would hide a mistyped directory, or a mistyped command."""
+    for given in getattr(args, "paths", None) or []:
+        if os.path.lexists(given):
+            continue
+        message = f"no such file or directory: {given}"
+        close = difflib.get_close_matches(given.lower(), COMMANDS, n=1, cutoff=0.7)
+        if close:
+            message += f" (if you meant the command, it is 'memscan {close[0]}')"
+        return message
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] not in (*COMMANDS, "-h", "--help", "-V", "--version"):
@@ -581,6 +743,11 @@ def main(argv: list[str] | None = None) -> int:
         with contextlib.suppress(AttributeError, ValueError):
             stream.reconfigure(errors="replace")  # type: ignore[union-attr]
     args = build_parser().parse_args(argv)
+    if args.func in (cmd_scan, cmd_baseline, cmd_mcp, cmd_fix, cmd_files):
+        missing = _missing_path(args)
+        if missing is not None:
+            _err(missing)
+            return EXIT_ERROR
     try:
         return int(args.func(args))
     except KeyboardInterrupt:

@@ -14,6 +14,7 @@
     merged: ["In effect", "ok"],
     rejected: ["Rejected", "alarm"],
     withdrawn: ["Withdrawn in the repository", "none"],
+    overridden: ["Rejected here, but in effect in the repository", "alarm"],
   };
   // The same states, in the two or three words a list row has room for.
   const STATUS_SHORT = {
@@ -22,7 +23,11 @@
     merged: "In effect",
     rejected: "Rejected",
     withdrawn: "Withdrawn",
+    overridden: "Overridden",
   };
+  // How many proposals or memories one request asks for. The server says how many there are in all.
+  const PAGE = 100;
+  const MAX_PAGES = 20;
 
   const ui = {
     ready: false,
@@ -33,8 +38,10 @@
     view: "inbox",
     arg: "",
     overview: null,
-    open: null,
+    open: null, // the proposals fetched so far; lists.open says how many there are and where the next page starts
     decided: null,
+    lists: { open: null, decided: null }, // { total, more, cursor } for each list
+    memoryTotal: 0,
     tab: "open",
     filter: "",
     mode: "", // "", "reject", "propose", "connect", "confirm-remove"
@@ -60,6 +67,7 @@
     overview: null,
     open: null,
     decided: null,
+    memoryTotal: 0,
     repo: null,
     memories: null,
     rules: null,
@@ -78,7 +86,7 @@
 
   /** Forget everything the last person saw, including a key or token that was on screen. */
   function forget() {
-    Object.assign(ui, SIGNED_OUT, { form: {}, invalid: {} });
+    Object.assign(ui, SIGNED_OUT, { form: {}, invalid: {}, lists: { open: null, decided: null } });
     for (const node of ghosts) node.remove();
     ghosts.clear();
     under.clear();
@@ -385,7 +393,7 @@
     }
 
     // The number of proposals waiting changed: the new figure rolls in, down when fewer, up when more.
-    const waiting = ui.open ? ui.open.length : null;
+    const waiting = ui.open ? totalOf("open") : null;
     if (shown.waiting !== null && waiting !== null && waiting !== shown.waiting) {
       const from = waiting < shown.waiting ? -7 : 7;
       for (const node of root.querySelectorAll(".tick")) play(node, [{ opacity: 0, transform: `translateY(${from}px)` }, { opacity: 1, transform: "none" }], { duration: 240 }, ".tick");
@@ -554,16 +562,48 @@
     render();
   }
 
+  /** One page of a list of proposals. `cursor` is the id the page starts below; 0 is the top of the list. */
+  const proposalsPage = (which, cursor) => api("GET", `/api/proposals?status=${which}&limit=${PAGE}` + (cursor ? `&before=${cursor}` : ""));
+
+  /** Fetch a list of proposals from its top: as many as are already on screen, in pages, and how many there are in all. */
+  async function loadProposals(which) {
+    const want = Math.max(PAGE, (ui[which] || []).length);
+    let items = [];
+    let page = null;
+    let cursor = 0;
+    for (let i = 0; i < MAX_PAGES && (i === 0 || (page.more && items.length < want)); i++) {
+      page = await proposalsPage(which, cursor);
+      items = items.concat(page.proposals);
+      cursor = page.proposals.length ? page.proposals[page.proposals.length - 1].id : cursor;
+    }
+    ui[which] = items;
+    ui.lists[which] = { total: Number(page.total) || items.length, more: page.more === true, cursor };
+  }
+
+  /** The next page of the list that is on screen, added below what is already there. */
+  function moreProposals() {
+    const which = ui.tab === "open" ? "open" : "decided";
+    return act(async () => {
+      const page = await proposalsPage(which, ui.lists[which] ? ui.lists[which].cursor : 0);
+      const have = new Set((ui[which] || []).map((p) => p.id));
+      ui[which] = (ui[which] || []).concat(page.proposals.filter((p) => !have.has(p.id)));
+      const cursor = page.proposals.length ? page.proposals[page.proposals.length - 1].id : ui.lists[which].cursor;
+      ui.lists[which] = { total: Number(page.total) || ui[which].length, more: page.more === true, cursor };
+    });
+  }
+
+  /** How many proposals a list holds on the server, which can be more than have been fetched. */
+  const totalOf = (which) => (ui.lists[which] ? Math.max(ui.lists[which].total, (ui[which] || []).length) : (ui[which] || []).length);
+
   async function loadShared() {
-    const [overview, open] = await Promise.all([api("GET", "/api/overview"), api("GET", "/api/proposals?status=open")]);
+    const [overview] = await Promise.all([api("GET", "/api/overview"), loadProposals("open")]);
     ui.overview = overview;
-    ui.open = open.proposals;
   }
 
   async function load() {
     const jobs = [loadShared()];
     if (ui.view === "inbox") {
-      jobs.push(api("GET", "/api/proposals?status=decided").then((d) => (ui.decided = d.proposals)));
+      jobs.push(loadProposals("decided"));
     } else if (ui.view === "repos" && ui.arg) {
       ui.repo = ui.repo && ui.repo.repo.slug === ui.arg ? ui.repo : null;
       jobs.push(api("GET", "/api/repos/" + slugPath(ui.arg)).then((d) => (ui.repo = d)));
@@ -596,12 +636,17 @@
     }
   }
 
-  async function search() {
+  /** Search the memory in effect. With `more`, fetch the next page of the search that is on screen. */
+  async function search(more) {
     const q = new URLSearchParams({ q: ui.form.q || "", repo: ui.form.repo || "" });
     const asked = q.toString();
+    const offset = more === true && search.shown === asked ? (ui.memories || []).length : 0;
     search.latest = asked;
-    const data = await api("GET", "/api/memories?" + asked);
-    if (search.latest === asked) ui.memories = data.memories; // a slower, older answer never replaces a newer one
+    const data = await api("GET", "/api/memories?" + asked + `&limit=${PAGE}` + (offset ? `&offset=${offset}` : ""));
+    if (search.latest !== asked) return; // a slower, older answer never replaces a newer one
+    ui.memories = offset ? ui.memories.concat(data.memories) : data.memories;
+    ui.memoryTotal = Math.max(Number(data.total) || 0, ui.memories.length);
+    search.shown = asked;
   }
 
   async function start() {
@@ -671,7 +716,7 @@
 
   function frame(content) {
     const totals = (ui.overview && ui.overview.totals) || { repos: 0, open: 0, failing: 0 };
-    const waiting = ui.open ? ui.open.length : totals.open;
+    const waiting = ui.open ? totalOf("open") : totals.open;
     const items = [
       [
         "inbox",
@@ -879,7 +924,7 @@
         open ? h("span", null, p.type) : status(STATUS_SHORT[p.status] || p.status, tone),
         open ? null : h("span", { class: "clip" }, p.type),
         p.blocked ? h("span", { class: "flag alarm" }, icon("alert"), "Flagged") : null,
-        p.note ? h("span", { class: "flag caution" }, icon("alert"), "Not applied") : null,
+        p.skipped ? h("span", { class: "flag caution" }, icon("alert"), "Skipped by the repository") : null,
         h("span", { class: "end" }, open ? pips(p) : null, whenBrief(open ? p.created : p.decided || p.created))
       )
     );
@@ -894,7 +939,8 @@
       if (!groups.has(p.repo)) groups.set(p.repo, []);
       groups.get(p.repo).push(p);
     }
-    const waiting = (ui.open || []).length;
+    const waiting = totalOf("open");
+    const which = ui.tab === "open" ? "open" : "decided";
     const tab = (id, label, n) =>
       h(
         "button",
@@ -922,9 +968,20 @@
         )
       );
     }
+    // The server holds more of this list than has been fetched: say how many, and offer the rest.
+    if (loaded && ui.lists[which] && ui.lists[which].more) {
+      rows.push(
+        h(
+          "div",
+          { class: "more" },
+          h("p", { class: "tally" }, `Showing ${loaded.length} of ${totalOf(which)}.` + (ui.filter ? " The filter looks at these only." : "")),
+          h("button", { class: "button secondary", type: "button", disabled: ui.busy, onclick: moreProposals }, "Show more")
+        )
+      );
+    }
     let body = rows;
     if (!loaded) body = skeleton(6);
-    else if (!rows.length) {
+    else if (!list.length && !(ui.lists[which] && ui.lists[which].more)) {
       const none = ui.overview && !ui.overview.repos.length;
       body = h(
         "div",
@@ -1074,7 +1131,9 @@
   const notice = (tone, glyph, ...content) => h("p", { class: "notice" + (tone ? " " + tone : "") }, icon(glyph), h("span", null, content));
 
   function proposalPane(p, list) {
-    const [label, tone] = STATUS[p.status] || [p.status, ""];
+    let [label, tone] = STATUS[p.status] || [p.status, ""];
+    // The repository said it could not carry the decision out: that is the state to show, with its reason.
+    if (p.skipped) [label, tone] = [p.status === "rejected" ? "Rejected, but the repository skipped it" : "Approved, but the repository skipped it", "caution"];
     const mine = p.reviews.find((v) => v.email.toLowerCase() === ui.me.email.toLowerCase());
     const at = list.findIndex((x) => x.id === p.id);
     const step = (by) => {
@@ -1102,6 +1161,7 @@
       merged: "Agents in this repository are told this.",
       rejected: p.applied ? "The repository has recorded the rejection, so the same text is not proposed again." : "The repository's CI will record the rejection on its next run.",
       withdrawn: "The entry left the repository's inbox before it was approved there.",
+      overridden: "Agents in this repository are told this, although it was rejected here.",
     }[p.status];
     const stage = ["approved", "applied", "merged"].indexOf(p.status);
 
@@ -1118,7 +1178,8 @@
           )
         : null,
       p.revived ? notice("caution", "undo", "This text was rejected or retired in this repository before. Approving it brings it back.") : null,
-      p.note ? notice("caution", "alert", h("strong", null, "The repository could not carry this out: "), p.note) : null,
+      p.status === "overridden" ? notice("alarm", "alert", h("strong", null, "The repository did not follow this rejection. "), p.note) : null,
+      p.skipped ? notice("caution", "alert", h("strong", null, "The repository could not carry this out: "), p.note) : null,
       next && stage < 0 ? notice("", "info", next) : null,
     ].filter(Boolean);
 
@@ -1338,6 +1399,8 @@
       } else {
         ui.open = ui.open.filter((x) => x.id !== p.id);
         ui.decided = [updated, ...(ui.decided || []).filter((x) => x.id !== p.id)];
+        if (ui.lists.open) ui.lists.open.total = Math.max(0, ui.lists.open.total - 1);
+        if (ui.lists.decided) ui.lists.decided.total += 1;
         toast(verdict === "approve" ? "Approved. The repository picks it up on its next CI run." : "Rejected.");
         if (ui.tab === "open") go("inbox", upcoming);
       }
@@ -1349,6 +1412,8 @@
       const data = await api("POST", `/api/proposals/${p.id}/reopen`, {});
       ui.decided = (ui.decided || []).filter((x) => x.id !== p.id);
       ui.open = [data.proposal, ...(ui.open || [])];
+      if (ui.lists.decided) ui.lists.decided.total = Math.max(0, ui.lists.decided.total - 1);
+      if (ui.lists.open) ui.lists.open.total += 1;
       ui.tab = "open";
       toast("Reopened for review.");
     });
@@ -1392,8 +1457,7 @@
           }[result.outcome];
           throw new Error(why || result.detail || "The text is missing, empty or too long");
         }
-        const open = await api("GET", "/api/proposals?status=open");
-        ui.open = open.proposals;
+        await loadProposals("open");
         ui.mode = "";
         ui.form = {};
         ui.tab = "open";
@@ -1881,7 +1945,9 @@
               h(
                 "p",
                 { class: "tally" },
-                `${plural(count, "memory", "memories")} in ${plural(groups.size, "repository", "repositories")}` + (words.length ? (count === 1 ? " matches." : " match.") : ".")
+                count < ui.memoryTotal
+                  ? `Showing ${count} of ${plural(ui.memoryTotal, "memory", "memories")}` + (words.length ? " that match." : ".")
+                  : `${plural(count, "memory", "memories")} in ${plural(groups.size, "repository", "repositories")}` + (words.length ? (count === 1 ? " matches." : " match.") : ".")
               ),
               [...groups].map(([repo, items]) => [
                 h("h2", { class: "section-title" }, h("button", { class: "link", type: "button", onclick: () => go("repos", repo) }, repo), h("span", null, items.length)),
@@ -1898,7 +1964,22 @@
                 h("p", null, words.length ? "Every word has to appear in the memory, its kind or its repository." : "Approved memory shows up here after a repository's CI pushes.")
               )
             ),
-      count >= 500 ? h("p", { class: "tally" }, "Showing the first 500. Narrow the search to see the rest.") : null
+      ui.memories && count < ui.memoryTotal
+        ? h(
+            "div",
+            { class: "more" },
+            h(
+              "button",
+              {
+                class: "button secondary",
+                type: "button",
+                disabled: ui.busy,
+                onclick: () => act(() => search(true)),
+              },
+              "Show more"
+            )
+          )
+        : null
     );
   }
 
@@ -2245,7 +2326,7 @@
     root.replaceChildren(...[content].flat().filter(Boolean));
     root.dataset.view = now;
     root.removeAttribute("aria-busy");
-    document.title = ui.me ? `${ui.open && ui.open.length ? `(${ui.open.length}) ` : ""}memscan Team` : "Sign in to memscan Team";
+    document.title = ui.me ? `${ui.open && totalOf("open") ? `(${totalOf("open")}) ` : ""}memscan Team` : "Sign in to memscan Team";
 
     if (was === now) {
       for (const [id, top] of Object.entries(scroll)) {

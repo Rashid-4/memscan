@@ -10,7 +10,8 @@
   </dl>
   <article class="prose">
     <h2 id="scanner">The scanner</h2>
-    <p>The memscan command, the GitHub Action and the pre-commit hook run on your machine or your CI runner. They make no network requests, have no telemetry and send nothing to us.</p>
+    <p>The memscan command, the GitHub Action and the pre-commit hook run on your machine or your CI runner. Scanning and reviewing make no network requests, there is no telemetry or update check, and nothing is ever sent to us.</p>
+    <p>Three things use the network, each only when you run it: <code>memscan pull</code> fetches the git repositories you configured as memory sources, <code>memscan mcp</code> starts and talks to the MCP servers in your own configuration, and the <code>memscan team</code> commands (and <code>memscan serve --team</code>) talk to a Team server. A Team server is one your organisation runs itself; <code>memscan team push</code> sends it the memory in effect, the proposals waiting, the scan’s findings, the paths of your agent files and how each MCP server is started. We do not operate it and receive none of it.</p>
 
     <h2 id="site">This website</h2>
     <ul>
@@ -21,7 +22,7 @@
     </ul>
 
     <h2 id="early-access">Early access</h2>
-    <p>If you request early access to memscan Team, we store what you submit (email, company, team size and the agents you use) along with the time of the request. Your IP address isn’t stored. To limit abuse, a salted hash of it is held in memory for about ten minutes and never written to disk. We use your details only to contact you about memscan Team. We don’t sell or share them. Email us to have them deleted.</p>
+    <p>If you request early access to memscan Team, we store what you submit (email, company, team size and the agents you use) along with the time of the request. Your IP address isn’t stored with it; like any request, the submission appears in the access logs described above. To limit abuse, a salted hash of the address is held in memory for about ten minutes and never written to disk. We use your details only to contact you about memscan Team. We don’t sell or share them. Email us to have them deleted, and we remove the record.</p>
 
     <h2 id="contact">Contact</h2>
     <p>Questions or deletion requests: <a href="mailto:{{contact_email}}">{{contact_email}}</a>.</p>
