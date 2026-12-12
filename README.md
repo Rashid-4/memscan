@@ -49,17 +49,17 @@ The two problems have one fix: treat what agents remember like code. Put it in t
 memscan needs Python 3.11 or newer and has no dependencies. Install it as a standalone command:
 
 ```bash
-pipx install memscan
+pipx install memscan-cli
 ```
 
 Or run it once without installing:
 
 ```bash
-pipx run memscan
-uvx memscan
+pipx run memscan-cli
+uvx memscan-cli
 ```
 
-Check the install with `memscan --version`. It should print `memscan 0.2.0`.
+The package is called `memscan-cli` on PyPI; the command it installs is `memscan`. Check the install with `memscan --version`. It should print `memscan 0.2.0`.
 
 ## Reviewed memory
 

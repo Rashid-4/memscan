@@ -64,7 +64,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - run: python -m pip install memscan==__VERSION__
+      - run: python -m pip install memscan-cli==__VERSION__
       - name: Tell the Team server what this repository's agents are told
         env:
           MEMSCAN_TEAM_TOKEN: ${{ secrets.MEMSCAN_TEAM_TOKEN }}

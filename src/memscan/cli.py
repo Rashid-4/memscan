@@ -447,7 +447,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - run: python -m pip install memscan=={version}
+      - run: python -m pip install memscan-cli=={version}
       # Hostile content, a bypassed review and agent files that drifted from the store all fail here.
       - run: memscan --format github --markdown "$GITHUB_STEP_SUMMARY"
       - run: memscan test

@@ -45,11 +45,11 @@
 
     <h2 id="install">Install</h2>
     <p>memscan needs Python 3.11 or newer and has no dependencies. Install it as a standalone command:</p>
-<pre>pipx install memscan</pre>
+<pre>pipx install memscan-cli</pre>
     <p>Or run it once without installing:</p>
-<pre>pipx run memscan
-uvx memscan</pre>
-    <p>Check the install with <code>memscan --version</code>. It should print <code>memscan {{version}}</code>.</p>
+<pre>pipx run memscan-cli
+uvx memscan-cli</pre>
+    <p>The package is called <code>memscan-cli</code> on PyPI; the command it installs is <code>memscan</code>. Check the install with <code>memscan --version</code>. It should print <code>memscan {{version}}</code>.</p>
 
     <h2 id="quick-start">Quick start</h2>
     <p>Run these at the top of a repository:</p>
@@ -365,7 +365,7 @@ jobs:
 <pre>memscan:
   image: python:3.13-slim
   script:
-    - pip install memscan
+    - pip install memscan-cli
     - memscan --format json --json memscan.json
   artifacts:
     when: always

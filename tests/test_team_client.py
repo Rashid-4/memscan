@@ -95,7 +95,7 @@ class InitTests(unittest.TestCase):
             self.assertIn("MEMSCAN_TEAM_TOKEN: ${{ secrets.MEMSCAN_TEAM_TOKEN }}", workflow)
             self.assertIn('branches: ["trunk"]', workflow)
             self.assertIn('--base "trunk"', workflow)
-            self.assertIn(f"memscan=={__version__}", workflow)
+            self.assertIn(f"pip install memscan-cli=={__version__}", workflow)
             self.assertNotIn("__", workflow.replace("__pycache__", ""), "every placeholder was filled in")
             self.assertNotIn("\t", workflow)
             self.assertNotIn(

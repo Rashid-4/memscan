@@ -2,9 +2,12 @@
 
 import os
 import stat
+import tomllib
 import unittest
+from pathlib import Path
 
-from helpers import TempRepo, run_cli, scan_repo, tag, vs
+from helpers import SRC, TempRepo, run_cli, scan_repo, tag, vs
+from memscan import __version__
 from memscan.models import Severity
 
 SCOTLAND = "\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f"
@@ -71,7 +74,9 @@ class InitTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertTrue((root / ".memscan.toml").is_file())
             workflow = (root / ".github/workflows/memscan.yml").read_text()
-            self.assertIn("pip install memscan==", workflow)
+            # The workflow installs the package under the name it is published as.
+            published = tomllib.loads((Path(SRC).parent / "pyproject.toml").read_text())["project"]["name"]
+            self.assertIn(f"pip install {published}=={__version__}", workflow)
             self.assertIn("--format github", workflow)
             self.assertIn("First scan: 2 agent file(s), 1 high.", out)
             self.assertIn("memscan mcp", out)

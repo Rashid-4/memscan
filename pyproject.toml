@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "memscan"
+name = "memscan-cli"  # "memscan" is too close to an existing PyPI project; the command is still memscan
 dynamic = ["version"]
 description = "Reviewed, git-native memory for coding agents, with a security scanner for everything they read"
 readme = "README.md"
@@ -35,6 +35,8 @@ Changelog = "https://github.com/Rashid-4/memscan/blob/main/CHANGELOG.md"
 
 [project.scripts]
 memscan = "memscan.cli:main"
+# `pipx run` and `uvx` look for a command named after the package.
+memscan-cli = "memscan.cli:main"
 
 [tool.setuptools.dynamic]
 version = { attr = "memscan.__version__" }

@@ -911,6 +911,29 @@ p {
   border-color: transparent;
 }
 
+/* On a phone the command needs the room: the copy button keeps its icon and gives up its word. */
+@media (max-width: 480px) {
+  .hero .install .copy {
+    min-width: 48px;
+    padding: 0;
+  }
+
+  .hero .install [data-copy-label] {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+@media (max-width: 359px) {
+  .hero .install code {
+    padding: 0 12px;
+    font-size: var(--t-mini);
+  }
+}
+
 .hero .button:not(.secondary) {
   border-color: var(--paper);
   background: var(--paper);
@@ -4243,7 +4266,7 @@ main.is-page {
 }
 
 .closing .install {
-  width: min(100%, 31rem);
+  width: min(100%, 34rem);
   margin-top: 32px;
   text-align: left;
 }
@@ -5250,6 +5273,31 @@ main.is-page {
   .evidence {
     row-gap: 28px;
   }
+
+  .closing .install {
+    height: auto;
+    min-height: 48px;
+  }
+
+  .closing .install code {
+    padding-block: 10px;
+    font-size: var(--t-mini);
+    white-space: normal;
+  }
+
+  /* Room for the command: the copy button keeps its icon and gives up its word. */
+  .closing .install .copy {
+    min-width: 48px;
+    padding: 0;
+  }
+
+  .closing .install [data-copy-label] {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
 }
 
 @media (max-width: 560px) {
@@ -5294,31 +5342,6 @@ main.is-page {
 
   .footer-legal {
     padding-bottom: 28px;
-  }
-
-  .closing .install {
-    height: auto;
-    min-height: 48px;
-  }
-
-  .closing .install code {
-    padding-block: 10px;
-    font-size: var(--t-mini);
-    white-space: normal;
-  }
-
-  /* Room for the command: the copy button keeps its icon and gives up its word. */
-  .closing .install .copy {
-    min-width: 48px;
-    padding: 0;
-  }
-
-  .closing .install [data-copy-label] {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
   }
 }
 

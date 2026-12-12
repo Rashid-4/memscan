@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [0.2.0] - 2026-12-12
 
+The first release on PyPI. The package is published as `memscan-cli`, because PyPI does not allow `memscan` next to an existing `mem-scan`. The command is `memscan`.
+
 ### Added
 - **memscan Team**, a self-hosted server for reviewing memory across repositories (`team/`, documented in `docs/team.md`).
   - An organisation-wide inbox: proposals from every connected repository's inbox, from people (`memscan team propose`, or the web app) and from agents (`memscan serve --team`).
