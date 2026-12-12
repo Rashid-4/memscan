@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["memscan-cli>=0.3.0"]
+dependencies = ["memscan-cli>=0.4.0"]
 
 [project.scripts]
 memscan-team = "memscan_team.__main__:main"

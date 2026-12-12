@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-12
+
+The Team server gains access per repository, editable proposals, roles from single sign-on groups and more notifications. On the command line, one change: `memscan team apply` carries an expiry set on the server.
+
 ### Team server
 - **Access per repository.** Each person has the repositories they may work in, as names or patterns (`acme/web`, `acme/*`, `*`); everyone starts with all of them and administrators always have all. To anyone else a repository is not there: not in lists, counts, search or rules, and one of its proposals asked for by number answers as a number that was never used does. An approval counts only while its reviewer may still work in the repository. Set under **People → Manage** or with `memscan-team user repos EMAIL PATTERN...`.
 - **A proposal can be edited before it is decided**: its text, kind, paths and an expiry, by a reviewer, an administrator or one of its proposers (**Edit**, or `E`). The result is a new proposal that is scanned again and has no reviews, and whoever edits becomes one of its proposers, so nobody edits a proposal and then gives the one approval it needs. Entries in a repository's inbox are still edited in the repository.
@@ -12,13 +16,15 @@ All notable changes to this project are documented here. The format follows [Kee
 - An administrator can see anyone's sign-in keys (label and dates, never the key) and revoke one in the web app, and a rule can be changed in place, keeping its number.
 - The database is schema 3 and is upgraded in place when the server first opens it. Back it up first: an older server refuses a newer database.
 - The Team server is MIT licensed, like the rest of the repository (`team/LICENSE`). Until now it carried no licence.
+- Its container image is built and run in CI: started as an unprivileged user with its data in a volume, signed in to, and stopped with `SIGTERM`.
 
 ### Command line
-- `memscan team apply` carries the expiry reviewers gave a proposal on the Team server. Version 0.3.0 leaves such a decision out and says why (`the decision does not match what was reviewed`); everything else about an edited proposal works with it.
+- `memscan team apply` carries the expiry reviewers gave a proposal on the Team server, so upgrade `memscan-cli` in a repository's CI along with the server. Version 0.3.0 leaves such a decision out and says why (`the decision does not match what was reviewed`); everything else about an edited proposal works with it.
 
 ### Website
 - **One command puts the site online**: `SITE_DOMAIN=... SITE_CONTACT=... docker compose -f site/deploy/compose.yml up -d --build` builds the site for that address, runs its signup server and puts Caddy in front for HTTPS. The address and the contact come from the environment (`MEMSCAN_SITE_URL`, `MEMSCAN_SITE_CONTACT`), so no file is edited, and a value that cannot be right stops the build.
 - The site's server can write its request log to a file that starts afresh each day and is deleted after thirty (`--access-log`), which is the retention the privacy page states. The image turns it on.
+- The site's image and the one-command deployment are built and brought up in CI, behind Caddy with HTTPS.
 
 ## [0.3.0] - 2026-12-12
 

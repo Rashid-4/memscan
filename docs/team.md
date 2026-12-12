@@ -214,7 +214,7 @@ A proposal that was sent to the server (from the web app, `memscan team propose`
 
 An edit does what a changed entry in a repository does. The result is a new proposal with a new number: it is scanned again, the reviews of the earlier text are dropped, and it has to be read before it can be decided. Text the scanner flags is refused and the proposal is left as it was. Whoever edits becomes its author, and everyone who wrote an earlier version stays one of its proposers, so nobody can edit a proposal and then be the one approval it needs. The audit log records `proposal.edited` with who did it and which proposal it replaced.
 
-An expiry set in an edit reaches the repository with `memscan-cli` newer than 0.3.0 in its CI. Version 0.3.0 does not know that a proposal sent to the server can carry one: it leaves that decision out, says why (`the decision does not match what was reviewed`), and the proposal shows the reason here until the repository is upgraded. Edits to the text, kind and paths work with 0.3.0.
+An expiry set in an edit reaches the repository with `memscan-cli` 0.4.0 or later in its CI. Version 0.3.0 does not know that a proposal sent to the server can carry one: it leaves that decision out, says why (`the decision does not match what was reviewed`), and the proposal shows the reason here until the repository is upgraded. Edits to the text, kind and paths work with 0.3.0.
 
 A proposal that is an entry in a repository's inbox is not edited here, because the repository is where that entry lives: change it there, and the next push brings the change (and starts its review again).
 

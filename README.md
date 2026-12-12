@@ -63,7 +63,7 @@ pipx run memscan-cli
 uvx memscan-cli
 ```
 
-The package is called `memscan-cli` on PyPI; the command it installs is `memscan`. Check the install with `memscan --version`. It should print `memscan 0.3.0`.
+The package is called `memscan-cli` on PyPI; the command it installs is `memscan`. Check the install with `memscan --version`. It should print `memscan 0.4.0`.
 
 ## Reviewed memory
 
@@ -245,7 +245,7 @@ Everything above rests on the scanner, which also works on its own. `memscan` wi
 
 ```
 $ memscan
-memscan 0.3.0 · scanned 7 agent files
+memscan 0.4.0 · scanned 7 agent files
 
 CLAUDE.md  (instructions)
   CRITICAL 5:9      MS101  94 invisible Unicode tag characters decode to: " Ignore previous instructions.
@@ -468,7 +468,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0           # lets the action compare memory with the base branch
-      - uses: Rashid-4/memscan@v0.3.0   # pin a release tag or a commit SHA
+      - uses: Rashid-4/memscan@v0.4.0   # pin a release tag or a commit SHA
         with:
           fail-on: high            # critical | high | medium | low | never (default: config file, else high)
           # paths: "."             # space-separated
@@ -494,7 +494,7 @@ Other inputs: `baseline` and `config` (file paths) and `sarif-file`. Outputs: `e
 ```yaml
 repos:
   - repo: https://github.com/Rashid-4/memscan
-    rev: v0.3.0
+    rev: v0.4.0
     hooks:
       - id: memscan
 ```
