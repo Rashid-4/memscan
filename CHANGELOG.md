@@ -49,6 +49,8 @@ Fixes from an end-to-end audit of 0.2.0 by three independent testers (the comman
 - `memscan team push` says how many memories or inbox entries the server left out, and when a rejection was not followed in the repository.
 - `memscan team push` and `apply` read the branch from GitLab CI, Jenkins, CircleCI, Bitbucket, Buildkite and Azure Pipelines as well as GitHub Actions, and stop with an error on a detached HEAD that nothing names, instead of treating it as the default branch.
 - `memscan serve --team` without a saved sign-in serves anyway and keeps proposals in the repository's inbox.
+- The time allowed for one call to a Team server (two minutes) now covers the whole call. It used to start counting only once the headers had arrived, so a server that sent its status line and headers a byte at a time could hold `memscan team push` or `apply`, and the CI job running it, for as long as it liked.
+- The Team server writes a request's log line before it sends the answer, so the line is there by the time the caller has the answer.
 
 ### Documentation and website
 - A **Commands** page on the website, generated from the program's own argument parser, so every command and option is documented by existing.

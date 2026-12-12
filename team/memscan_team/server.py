@@ -474,12 +474,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for name, value in self._headers("application/json; charset=utf-8", len(body)).items():
             self.send_header(name, value)
         self.end_headers()
-        if getattr(self, "command", None) != "HEAD":
-            self.wfile.write(body)
         method = inline(str(getattr(self, "command", None) or "?"), 20)
         path = inline(urlsplit(str(getattr(self, "path", ""))[:2048]).path[:400], 200)
         where = self._ip() if headers is not None else str(self.client_address[0])
         sys.stderr.write(f"{self.log_date_time_string()} {where} {method} {path} {code}\n")
+        if getattr(self, "command", None) != "HEAD":
+            self.wfile.write(body)
 
     # --- Answers ----------------------------------------------------------------------------------------
 
@@ -515,12 +515,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for name, value in headers.items():
             self.send_header(name, value.replace("\r", "").replace("\n", ""))  # one header is one line
         self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+        # Logged before the answer goes out: whoever receives it can count on the line being there.
         path = urlsplit(self.path[:2048]).path
         if not path.startswith(("/fonts/", "/app.", "/favicon")):
             shown = inline(path[:400], 200)
             sys.stderr.write(f"{self.log_date_time_string()} {self._ip()} {self.command} {shown} {status}\n")
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _json(self, status: int, payload: dict[str, Any], extra: dict[str, str] | None = None) -> None:
         self._send(status, json.dumps(payload, ensure_ascii=True).encode(), "application/json; charset=utf-8", extra)

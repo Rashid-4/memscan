@@ -18,9 +18,11 @@ import json
 import os
 import re
 import stat
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -76,6 +78,31 @@ def _read(source: Any, limit: int, deadline: float) -> bytes:
         if size > limit:
             raise ValueError("the answer was too large")
         chunks.append(chunk)
+
+
+def _within(deadline: float, work: Callable[[], bytes]) -> bytes:
+    """The result of `work`, or TimeoutError once the deadline has passed.
+
+    The time allowed for one read does not bound a call: a server that sends its status line and headers
+    a byte at a time passes every such check and can hold a CI job for hours. The call runs in a thread
+    of its own, and is given up on when its time is over, whatever it is waiting for."""
+    outcome: list[tuple[bool, Any]] = []
+
+    def run() -> None:
+        try:
+            outcome.append((True, work()))
+        except BaseException as e:  # handed to the caller below, whatever it is
+            outcome.append((False, e))
+
+    worker = threading.Thread(target=run, name="memscan-team-call", daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()) + 0.25)
+    if not outcome:
+        raise TimeoutError("the answer took too long")
+    done, value = outcome[0]
+    if done:
+        return bytes(value)
+    raise value
 
 
 def credentials_path() -> Path:
@@ -193,8 +220,7 @@ class Client:
         opener = _DIRECT if parts.hostname in _LOCAL else _OPENER
         deadline = time.monotonic() + DEADLINE
         try:
-            with opener.open(request, timeout=30) as response:
-                raw = _read(response, MAX_RESPONSE, deadline)
+            raw = _within(deadline, lambda: self._exchange(opener, request, deadline))
         except urllib.error.HTTPError as e:
             message = ""
             with contextlib.suppress(OSError, ValueError, AttributeError, RecursionError, http.client.HTTPException):
@@ -216,6 +242,11 @@ class Client:
         if not isinstance(answer, dict) or answer.get("ok") is not True:
             raise StoreError("the Team server's answer was not understood")
         return answer
+
+    @staticmethod
+    def _exchange(opener: urllib.request.OpenerDirector, request: urllib.request.Request, deadline: float) -> bytes:
+        with opener.open(request, timeout=30) as response:
+            return _read(response, MAX_RESPONSE, deadline)
 
     def repo_path(self, tail: str) -> str:
         return f"/api/v1/repos/{quote(self.repo, safe='/')}/{tail}"

@@ -440,6 +440,17 @@ class TransportTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 8)
         self.assertIn("took too long", str(caught.exception))
 
+    def test_a_server_that_drips_its_headers_cannot_hold_a_call_open_either(self):
+        # The status line and headers arrive before anything can be counted against a limit on the body.
+        # Sent a byte at a time, they kept a call open for as long as the server liked.
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" + b"X-Filler: " + b"a" * 4000 + b"\r\n\r\n"
+        url = self.serve_raw(head + b'{"ok": true}', drip=0.05)  # about three and a half minutes to finish
+        started = time.monotonic()
+        with mock.patch.object(teamclient, "DEADLINE", 1.0), self.assertRaises(StoreError) as caught:
+            teamclient.Client(url, "acme/web", "mst_r_x").call("GET", "/api/v1/whoami")
+        self.assertLess(time.monotonic() - started, 6)
+        self.assertIn("took too long", str(caught.exception))
+
     def test_a_server_on_this_machine_is_never_reached_through_a_proxy(self):
         proxy = Receiver()
         self.addCleanup(proxy.close)
