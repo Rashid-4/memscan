@@ -225,6 +225,8 @@ class Client:
             message = ""
             with contextlib.suppress(OSError, ValueError, AttributeError, RecursionError, http.client.HTTPException):
                 message = json.loads(_read(e, 64 * 1024, deadline)).get("error", "")
+            with contextlib.suppress(OSError):
+                e.close()  # the refusal has been read: its connection is closed here, not left to the collector
             if 300 <= e.code < 400:
                 message = "it answered with a redirect; check the address in [team] url"
             detail = inline(str(message), 300) or f"HTTP {e.code}"
@@ -554,6 +556,7 @@ def _apply_one(store: Store, d: dict[str, Any], out: Applied, dry_run: bool) -> 
     else:
         kind, author, paths = _text(d, "type"), _text(d, "author"), _strings(d, "paths")
         source, session, taken_from, evidence = (_text(d, k) for k in ("source", "session", "taken_from", "evidence"))
+        expires = _text(d, "expires")  # a proposal edited on the server may have been given an expiry
         sent: dict[str, Any] = {
             "body": body,
             "type": kind,
@@ -562,6 +565,7 @@ def _apply_one(store: Store, d: dict[str, Any], out: Applied, dry_run: bool) -> 
             "session": session,
             "origin": taken_from,
             "evidence": evidence,
+            "expires": expires,
             "paths": paths,
         }
         if review_digest(sent) != digest:
@@ -574,6 +578,7 @@ def _apply_one(store: Store, d: dict[str, Any], out: Applied, dry_run: bool) -> 
             source=source,
             session=session,
             origin=taken_from,
+            expires=expires,
             author=author or "unknown",
             created=_text(d, "created")[:10],
             again=True,

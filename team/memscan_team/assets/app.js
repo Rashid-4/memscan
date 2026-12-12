@@ -44,7 +44,10 @@
     memoryTotal: 0,
     tab: "open",
     filter: "",
-    mode: "", // "", "reject", "propose", "connect", "confirm-remove"
+    mode: "", // "", "reject", "propose", "edit", "connect", "confirm-remove"
+    ssoOnly: false, // people sign in through the identity provider only: there is no key to ask for
+    person: null, // the person whose access and keys an administrator has open: { user, keys }
+    ruleId: 0, // the rule being changed in the rules form; 0 when the form adds one
     repo: null,
     memories: null,
     rules: null,
@@ -86,7 +89,7 @@
 
   /** Forget everything the last person saw, including a key or token that was on screen. */
   function forget() {
-    Object.assign(ui, SIGNED_OUT, { form: {}, invalid: {}, lists: { open: null, decided: null } });
+    Object.assign(ui, SIGNED_OUT, { form: {}, invalid: {}, lists: { open: null, decided: null }, person: null, ruleId: 0 });
     for (const node of ghosts) node.remove();
     ghosts.clear();
     under.clear();
@@ -541,6 +544,8 @@
     ui.arg = arg;
     if (moved) {
       ui.mode = "";
+      ui.person = null;
+      ui.ruleId = 0;
       ui.error = "";
       ui.errorAt = "";
       ui.secret = null;
@@ -654,7 +659,7 @@
     try {
       // One request that is never an error: it says how to sign in, and whether this browser already is.
       const config = await api("GET", "/api/config");
-      Object.assign(ui, { sso: config.sso, version: config.version });
+      Object.assign(ui, { sso: config.sso, ssoOnly: config.sso_only === true, version: config.version });
       signedIn = Boolean(config.user);
       if (signedIn) Object.assign(ui, { me: config.user, csrf: config.csrf });
     } catch (e) {
@@ -671,6 +676,7 @@
   function viewSignin() {
     const submit = (e) => {
       e.preventDefault();
+      if (ui.ssoOnly) return;
       const key = (ui.form.key || "").trim();
       if (!check({ key: key ? "" : "Paste your sign-in key to continue." })) return;
       act(async () => {
@@ -688,14 +694,18 @@
         icon("mark", "mark"),
         h("div", null, h("h1", null, "Sign in to memscan Team"), h("p", null, "Review what your organisation's agents are told, before they are told it.")),
         errorBox(),
-        field(
-          "Sign-in key",
-          "key",
-          { type: "password", autocomplete: "off", spellcheck: "false", required: true, placeholder: "mst_u_…" },
-          "An administrator creates one for you on the People page."
-        ),
-        h("button", { class: "button large", type: "submit", disabled: ui.busy }, ui.busy ? "Signing in…" : "Sign in"),
-        ui.sso ? [h("div", { class: "or" }, "or"), h("a", { class: "button secondary large", href: "/auth/oidc/start" }, "Continue with single sign-on")] : null
+        ui.ssoOnly
+          ? h("a", { class: "button large", href: "/auth/oidc/start" }, "Continue with single sign-on")
+          : [
+              field(
+                "Sign-in key",
+                "key",
+                { type: "password", autocomplete: "off", spellcheck: "false", required: true, placeholder: "mst_u_…" },
+                "An administrator creates one for you on the People page."
+              ),
+              h("button", { class: "button large", type: "submit", disabled: ui.busy }, ui.busy ? "Signing in…" : "Sign in"),
+              ui.sso ? [h("div", { class: "or" }, "or"), h("a", { class: "button secondary large", href: "/auth/oidc/start" }, "Continue with single sign-on")] : null,
+            ]
       ),
       h("p", { class: "signin-foot" }, ui.version ? `memscan Team ${ui.version} on ` : "", h("span", { class: "mono" }, location.host))
     );
@@ -1045,7 +1055,7 @@
         ),
         h("div", { class: "queue-body", id: "list" }, body)
       ),
-      ui.mode === "propose" ? proposePane() : selected ? proposalPane(selected, list) : restPane(waiting)
+      ui.mode === "propose" || (ui.mode === "edit" && selected) ? proposePane(ui.mode === "edit" ? selected : null) : selected ? proposalPane(selected, list) : restPane(waiting)
     );
   }
 
@@ -1292,10 +1302,31 @@
     );
   }
 
+  /** May the person signed in change this proposal's text or scope? Only one sent to this server, and only before it is decided. The server has the last word. */
+  const canEdit = (p) => p.status === "open" && p.origin === "direct" && (canReview() || String(p.author || "").toLowerCase() === ui.me.email.toLowerCase());
+
+  function startEdit(p) {
+    if (p.origin !== "direct") {
+      toast("This is an entry in the repository's inbox. Edit it in the repository.");
+      render();
+      return;
+    }
+    if (!canEdit(p)) return;
+    ui.mode = "edit";
+    ui.error = "";
+    ui.invalid = {};
+    ui.form = { type: p.type, text: p.body, paths: p.paths.join(" "), expires: p.expires || "" };
+    render();
+    focusKey("text");
+  }
+
+  const editButton = (p) =>
+    canEdit(p) ? h("button", { class: "button secondary large", type: "button", disabled: ui.busy, onclick: () => startEdit(p) }, "Edit", h("kbd", null, "E")) : null;
+
   function decideBar(p, mine) {
     if (p.status === "open") {
       if (!canReview()) {
-        return h("div", { class: "decide" }, h("span", { class: "hint" }, "Reviewers and administrators decide proposals. You can read along."));
+        return h("div", { class: "decide" }, editButton(p), h("span", { class: "hint" }, "Reviewers and administrators decide proposals. You can read along."));
       }
       if (ui.mode === "reject") {
         return h(
@@ -1363,6 +1394,7 @@
           "Reject",
           h("kbd", null, "R")
         ),
+        editButton(p),
         h("span", { class: "keys" }, h("kbd", null, "J"), h("kbd", null, "K"), "to move through the list")
       );
     }
@@ -1419,8 +1451,10 @@
     });
   }
 
-  function proposePane() {
-    const repos = ((ui.overview && ui.overview.repos) || []).map((r) => [r.slug, r.slug]);
+  /** The form for a new proposal or, with `editing`, for changing one that is waiting for review. */
+  function proposePane(editing) {
+    const repos = editing ? [[editing.repo, editing.repo]] : ((ui.overview && ui.overview.repos) || []).map((r) => [r.slug, r.slug]);
+    const title = editing ? "Change this proposal" : "Propose memory";
     const cancel = () => {
       ui.mode = "";
       ui.error = "";
@@ -1443,9 +1477,21 @@
     if (!ui.form.type) ui.form.type = "note";
     const submit = (e) => {
       e.preventDefault();
-      if (!check({ text: (ui.form.text || "").trim() ? "" : "Write what the agents should be told." })) return;
+      const expires = (ui.form.expires || "").trim();
+      if (!check({ text: (ui.form.text || "").trim() ? "" : "Write what the agents should be told.", expires: !editing || !expires || /^\d{4}-\d{2}-\d{2}$/.test(expires) ? "" : "A date such as 2027-06-30, or nothing." })) return;
       act(async () => {
         const paths = (ui.form.paths || "").split(/[\s,]+/).filter(Boolean);
+        if (editing) {
+          // The answer is a new proposal with a new number: the old one, and its reviews, are gone.
+          const data = await api("POST", `/api/proposals/${editing.id}/edit`, { text: ui.form.text || "", type: ui.form.type, paths, expires });
+          ui.open = [data.proposal, ...(ui.open || []).filter((x) => x.id !== editing.id)];
+          ui.mode = "";
+          ui.form = {};
+          ui.tab = "open";
+          toast("Changed. Reviews of the earlier text were dropped.");
+          go("inbox", data.proposal.id);
+          return;
+        }
         const item = { text: ui.form.text || "", type: ui.form.type, paths, evidence: ui.form.evidence || "", source: "web" };
         const data = await api("POST", `/api/v1/repos/${slugPath(ui.form.repo)}/proposals`, { proposals: [item] });
         const result = (data.results && data.results[0]) || {};
@@ -1468,8 +1514,8 @@
     const counter = h("span", { class: "counter" }, `${(ui.form.text || "").length} of 4000`);
     return h(
       "form",
-      { class: "sheet-pane", novalidate: true, onsubmit: submit, "aria-label": "Propose memory" },
-      h("div", { class: "sheet-bar" }, backButton(), h("h2", null, "Propose memory")),
+      { class: "sheet-pane", novalidate: true, onsubmit: submit, "aria-label": title },
+      h("div", { class: "sheet-bar" }, backButton(), h("h2", null, title)),
       h(
         "div",
         { class: "sheet-scroll", id: "detail" },
@@ -1477,7 +1523,7 @@
           "div",
           { class: "form-body sheet-body" },
           ui.error && !ui.errorAt ? h("div", { class: "span" }, errorBox()) : null,
-          field("Repository", "repo", { tag: "select", options: repos }),
+          field("Repository", "repo", { tag: "select", options: repos, disabled: Boolean(editing) }),
           field("Kind", "type", { tag: "select", options: TYPES.map((t) => [t, cap(t)]) }),
           h(
             "div",
@@ -1492,15 +1538,17 @@
             counter
           ),
           field("Only for these paths", "paths", { placeholder: "apps/web/**", optional: true, spellcheck: "false" }, "Leave empty for the whole repository."),
-          field("Evidence", "evidence", { placeholder: "A pull request, issue or file", optional: true }, "Where this was learned.")
+          editing
+            ? field("Expires", "expires", { placeholder: "2027-06-30", optional: true, spellcheck: "false" }, "The day after which agents are no longer told this. Leave empty for no expiry.")
+            : field("Evidence", "evidence", { placeholder: "A pull request, issue or file", optional: true }, "Where this was learned.")
         )
       ),
       h(
         "div",
         { class: "decide" },
-        h("button", { class: "button large", type: "submit", disabled: ui.busy }, "Send for review"),
+        h("button", { class: "button large", type: "submit", disabled: ui.busy }, editing ? "Save changes" : "Send for review"),
         h("button", { class: "button secondary large", type: "button", onclick: cancel }, "Cancel"),
-        h("span", { class: "hint" }, "The text is scanned before it is accepted.")
+        h("span", { class: "hint" }, editing ? "It is scanned again, its reviews are dropped, and you become one of its proposers." : "The text is scanned before it is accepted.")
       )
     );
   }
@@ -1512,6 +1560,9 @@
     if (value === "pass") return status("Passing", "ok");
     return status("No push yet", "none");
   }
+
+  /** A repository whose snapshots have stopped coming: how long it has been, where the time of its last push would be. */
+  const quiet = (r) => h("span", { class: "flag caution", title: r.pushed ? `Last push ${r.pushed}` : "It has never pushed" }, icon("alert"), r.pushed ? `No push for ${plural(r.quiet_days, "day")}` : `Never pushed, connected ${plural(r.quiet_days, "day")} ago`);
 
   function grade(r) {
     if (!r.health_grade) return h("span", { class: "grade none", title: "No health report yet" }, h("b", null, "–"));
@@ -1531,7 +1582,8 @@
       ? "\u00a0"
       : o.repos.length
         ? `${plural(t.memories, "memory", "memories")} in effect across ${plural(t.repos, "repository", "repositories")}. ` +
-          (t.failing ? `${plural(t.failing, "repository is", "repositories are")} failing the scan.` : "Every scan is passing.")
+          (t.failing ? `${plural(t.failing, "repository is", "repositories are")} failing the scan.` : "Every scan is passing.") +
+          (o.stale ? ` ${plural(o.stale, "repository has", "repositories have")} stopped pushing, so what is shown for ${o.stale === 1 ? "it" : "them"} may be out of date.` : "")
         : "No repository is connected yet.";
     return h(
       "div",
@@ -1598,7 +1650,7 @@
                       h("td", { class: "p3" }, grade(r)),
                       h("td", { class: "num p3" }, r.memories),
                       h("td", { class: "num" + (r.open ? "" : " quiet") }, r.open ? h("span", { class: "count waiting" }, r.open) : "0"),
-                      h("td", { class: "num quiet p2" }, when(r.pushed))
+                      h("td", { class: "num quiet p2" }, r.stale ? quiet(r) : when(r.pushed))
                     )
                   )
                 )
@@ -1707,7 +1759,8 @@
           null,
           crumbs,
           h("h1", null, r.slug),
-          r.pushed ? null : h("p", null, "Its CI has not pushed yet. Run 'memscan team init' in the repository and save its token as a secret.")
+          r.pushed ? null : h("p", null, "Its CI has not pushed yet. Run 'memscan team init' in the repository and save its token as a secret."),
+          r.stale && r.pushed ? h("p", null, quiet(r), " What is shown here is from its last push and may be out of date. Check its 'memscan team' CI job and its token.") : null
         )
       ),
       errorBox(),
@@ -1993,7 +2046,8 @@
       if (!check({ min: Number.isInteger(min) && min >= 1 && min <= 10 ? "" : "A whole number from 1 to 10." })) return;
       act(async () => {
         const reviewers = (ui.form.reviewers || "").split(/[\s,;]+/).filter(Boolean);
-        await api("POST", "/api/rules", {
+        const changing = ui.ruleId;
+        await api("POST", changing ? `/api/rules/${changing}` : "/api/rules", {
           repo: (ui.form.rrepo || "*").trim() || "*",
           path: (ui.form.path || "").trim(),
           reviewers,
@@ -2002,9 +2056,25 @@
           note: ui.form.note || "",
         });
         ui.form = {};
+        ui.ruleId = 0;
         ui.rules = (await api("GET", "/api/rules")).rules;
-        toast("Rule added. It applies to open proposals from now on.");
+        toast(changing ? "Rule changed. Open proposals were checked against it." : "Rule added. It applies to open proposals from now on.");
       }, "rule");
+    };
+    const change = (r) => {
+      ui.ruleId = r.id;
+      ui.error = "";
+      ui.invalid = {};
+      ui.form = { rrepo: r.repo, path: r.path, reviewers: r.reviewers.join(", "), min: String(r.min_approvals), note: r.note, self: r.allow_self };
+      render();
+      focusKey("rrepo");
+    };
+    const leave = () => {
+      ui.ruleId = 0;
+      ui.error = "";
+      ui.invalid = {};
+      ui.form = {};
+      render();
     };
     const remove = (r) =>
       act(async () => {
@@ -2052,7 +2122,12 @@
                       h("small", null, (r.allow_self ? "The proposer may be one of them." : "The proposer does not count.") + (r.note ? ` ${r.note}` : ""))
                     ),
                     isAdmin()
-                      ? h("button", { class: "button ghost small", type: "button", disabled: ui.busy, "aria-label": `Remove the rule for ${r.repo}`, onclick: () => remove(r) }, "Remove")
+                      ? h(
+                          "div",
+                          { class: "buttons" },
+                          h("button", { class: "button ghost small", type: "button", disabled: ui.busy, "aria-label": `Change the rule for ${r.repo}`, onclick: () => change(r) }, "Edit"),
+                          h("button", { class: "button ghost small", type: "button", disabled: ui.busy, "aria-label": `Remove the rule for ${r.repo}`, onclick: () => remove(r) }, "Remove")
+                        )
                       : null
                   )
                 )
@@ -2063,7 +2138,7 @@
         ? h(
             "form",
             { class: "panel", novalidate: true, onsubmit: add, "data-flip": "rule-form" },
-            h("h2", null, "Add a rule"),
+            h("h2", null, ui.ruleId ? `Change rule ${ui.ruleId}` : "Add a rule"),
             h(
               "div",
               { class: "panel-form" },
@@ -2080,7 +2155,13 @@
                 "The person who proposed the memory may be one of the approvers"
               )
             ),
-            h("div", { class: "panel-foot" }, h("button", { class: "button", type: "submit", disabled: ui.busy }, "Add rule"), h("span", { class: "hint" }, "It applies to proposals that are open now, too."))
+            h(
+              "div",
+              { class: "panel-foot" },
+              h("button", { class: "button", type: "submit", disabled: ui.busy }, ui.ruleId ? "Save rule" : "Add rule"),
+              ui.ruleId ? h("button", { class: "button secondary", type: "button", onclick: leave }, "Cancel") : null,
+              h("span", { class: "hint" }, ui.ruleId ? "It keeps its number. Open proposals are checked against it again." : "It applies to proposals that are open now, too.")
+            )
           )
         : h("p", { class: "tally" }, "Administrators add and remove rules.")
     );
@@ -2130,6 +2211,93 @@
         ui.keys = ui.keys.filter((x) => x.id !== k.id);
         toast("Key revoked.");
       });
+    // One person's access and keys, for an administrator. The keys are named and dated; a key itself is never shown.
+    const manage = (u) =>
+      act(async () => {
+        const data = await api("GET", `/api/users/${u.id}/keys`);
+        ui.person = { user: data.user, keys: data.keys };
+        ui.form = { ...ui.form, access: data.user.repos.join(" ") };
+      });
+    const saveAccess = (e) => {
+      e.preventDefault();
+      const repos = (ui.form.access || "").split(/[\s,;]+/).filter(Boolean);
+      if (!check({ access: repos.length ? "" : "Name at least one repository or pattern. * is every repository." })) return;
+      act(async () => {
+        const data = await api("POST", `/api/users/${ui.person.user.id}`, { repos });
+        ui.person = { ...ui.person, user: data.user };
+        ui.users = ui.users.map((x) => (x.id === data.user.id ? { ...x, ...data.user } : x));
+        ui.form = { ...ui.form, access: data.user.repos.join(" ") };
+        toast("Saved.");
+      }, "access");
+    };
+    const revokeFor = (k) =>
+      act(async () => {
+        await api("DELETE", `/api/keys/${k.id}`);
+        ui.person = { ...ui.person, keys: ui.person.keys.filter((x) => x.id !== k.id) };
+        ui.users = (await api("GET", "/api/users")).users;
+        if (ui.person.user.id === ui.me.id) ui.keys = (await api("GET", "/api/keys")).keys;
+        toast("Key revoked. Sessions it opened have ended.");
+      });
+    const keyTable = (keys, onRevoke) =>
+      h(
+        "table",
+        { class: "table" },
+        h("thead", null, h("tr", null, h("th", { scope: "col" }, "Key"), h("th", { scope: "col", class: "p3" }, "Created"), h("th", { scope: "col" }, "Last used"), h("th", { scope: "col" }, h("span", { class: "sr" }, "Revoke")))),
+        h(
+          "tbody",
+          null,
+          keys.map((k) =>
+            h(
+              "tr",
+              null,
+              h("td", null, k.label ? h("b", null, k.label) : h("span", { class: "quiet" }, "No label")),
+              h("td", { class: "quiet p3" }, when(k.created)),
+              h("td", { class: "quiet" }, k.last_used ? when(k.last_used) : "Never"),
+              h("td", { class: "num" }, h("button", { class: "button danger small", type: "button", disabled: ui.busy, "aria-label": `Revoke the key ${k.label || "with no label"}`, onclick: () => onRevoke(k) }, "Revoke"))
+            )
+          )
+        )
+      );
+    const personPanel = () => {
+      const u = ui.person.user;
+      return h(
+        "div",
+        { class: "panel", "data-flip": "person", "data-enter": "drop" },
+        h("h2", null, `${u.name || u.email}: repositories and sign-in keys`),
+        h(
+          "form",
+          { class: "panel-form access", novalidate: true, onsubmit: saveAccess },
+          ui.error && ui.errorAt === "access" ? h("div", { class: "span" }, errorBox("access")) : null,
+          field(
+            "Repositories they may work in",
+            "access",
+            { placeholder: "*", spellcheck: "false", autocomplete: "off" },
+            u.role === "admin"
+              ? "Administrators may work in every repository, whatever is set here."
+              : "Names or patterns such as acme/*, separated by spaces. * is every repository. Everything else is hidden from them."
+          ),
+          h("button", { class: "button", type: "submit", disabled: ui.busy }, "Save access")
+        ),
+        ui.person.keys.length ? keyTable(ui.person.keys, revokeFor) : h("p", { class: "note" }, "They have no sign-in keys."),
+        h(
+          "div",
+          { class: "panel-foot" },
+          h(
+            "button",
+            {
+              class: "button secondary",
+              type: "button",
+              onclick: () => {
+                ui.person = null;
+                render();
+              },
+            },
+            "Close"
+          ),
+          h("span", { class: "hint" }, "A key is shown once, when it is made. Here it has only its name and dates.")
+        )
+      );
+    };
 
     return h(
       "div",
@@ -2150,7 +2318,7 @@
         ? [
             h(
               "div",
-              { class: "panel", "data-flip": "roster" },
+              { class: "panel roster-panel", "data-flip": "roster" },
               h("div", { class: "roster-head", "aria-hidden": "true" }, h("span", null, "Person"), h("span", null, "Role"), h("span", { class: "num" }, "Keys"), h("span", null, "Access"), h("span")),
               !ui.users
                 ? skeleton(4)
@@ -2161,7 +2329,13 @@
                       h(
                         "li",
                         { class: u.disabled ? "off" : null },
-                        h("div", { class: "name" }, u.name || u.email, u.name ? h("small", null, u.email) : null),
+                        h(
+                          "div",
+                          { class: "name" },
+                          u.name || u.email,
+                          u.name ? h("small", null, u.email) : null,
+                          u.role !== "admin" && u.repos && !u.repos.includes("*") ? h("small", null, "Only " + (u.repos.join(", ") || "no repository")) : null
+                        ),
                         h(
                           "span",
                           { class: "select" },
@@ -2176,7 +2350,8 @@
                         h(
                           "div",
                           { class: "buttons" },
-                          h("button", { class: "button secondary small", type: "button", disabled: ui.busy, onclick: () => keyFor(u) }, "New key"),
+                          h("button", { class: "button secondary small", type: "button", disabled: ui.busy, "aria-label": `Repositories and keys of ${u.email}`, onclick: () => manage(u) }, "Manage"),
+                          ui.ssoOnly ? null : h("button", { class: "button secondary small", type: "button", disabled: ui.busy, onclick: () => keyFor(u) }, "New key"),
                           h(
                             "button",
                             { class: "button small " + (u.disabled ? "secondary" : "danger"), type: "button", disabled: ui.busy, onclick: () => change(u, { disabled: !u.disabled }) },
@@ -2187,6 +2362,7 @@
                     )
                   )
             ),
+            ui.person ? personPanel() : null,
             h(
               "form",
               { class: "panel", novalidate: true, onsubmit: addPerson, "data-flip": "person-form" },
@@ -2232,7 +2408,10 @@
               )
             : h("p", { class: "note" }, "You have no sign-in keys. You are signed in through single sign-on.")
       ),
-      h(
+      // Where people sign in through the provider only, a key would be refused: none is offered.
+      ui.ssoOnly
+        ? h("p", { class: "tally" }, "People sign in through single sign-on here, so sign-in keys are not used.")
+        : h(
         "form",
         { class: "panel", onsubmit: newKey, "data-flip": "key-form" },
         h("h2", null, "Create a key"),
@@ -2378,6 +2557,9 @@
       e.preventDefault();
     } else if (k === "/") {
       focusKey("filter");
+      e.preventDefault();
+    } else if (k === "e" && selected && selected.status === "open" && !ui.busy) {
+      startEdit(selected);
       e.preventDefault();
     } else if (selected && selected.status === "open" && canReview() && !ui.busy) {
       if (k === "a" && !selected.blocked) {

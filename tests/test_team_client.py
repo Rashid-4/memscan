@@ -795,6 +795,23 @@ class ReportedDefectTests(unittest.TestCase):
             c.cli("team", "apply")
             self.assertEqual(c.store().dismissed[fingerprint("Use tabs.")]["reason"], reason + "!")
 
+    def test_a_proposal_edited_on_the_server_is_applied_as_it_was_reviewed_expiry_included(self):
+        with Connected() as c:
+            c.cli("team", "propose", "Use tabs.", "--path", "src/**", **c.as_person("mei@acme.dev"))
+            (first,) = c.live.team.proposals("open")
+            change = {"text": "Use tabs in Makefiles only.", "type": "convention", "expires": "2099-01-31"}
+            edited = c.live.team.edit(first["id"], c.live.grace, change)
+            c.live.team.review(edited["id"], c.live.ada, "approve")
+            out = c.cli("team", "apply")
+            self.assertIn(f"approved  #{edited['id']} Use tabs in Makefiles only.", out)
+            self.assertNotIn("skipped", out)
+            (entry,) = c.store().approved
+            self.assertEqual(
+                (entry.body, entry.type, entry.paths, entry.expires, entry.author),
+                ("Use tabs in Makefiles only.", "convention", ("src/**",), "2099-01-31", "grace@acme.dev"),
+            )
+            self.assertEqual(c.statuses(), {"Use tabs in Makefiles only.": "applied"})
+
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_a_detached_head_is_not_taken_for_the_default_branch(self):
         def git(*args):

@@ -13,6 +13,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -755,10 +756,16 @@ class SingleSignOnTests(unittest.TestCase):
 
         live.team.update_user(person["id"], disabled=True)
         query, cookie = self.begin(live)
-        self.claims(query, email="new@acme.dev")
+        self.claims(query, email="new@acme.dev", sub="id-of-new@ACME.dev")  # the same person as before
         status, page, _ = self.finish(live, query, cookie)
         self.assertEqual(status, 403)
         self.assertIn(b"disabled", page)
+        # Someone else with that address is not told what state the account is in.
+        query, cookie = self.begin(live)
+        self.claims(query, email="new@acme.dev", sub="someone-else")
+        status, page, _ = self.finish(live, query, cookie)
+        self.assertEqual(status, 403)
+        self.assertNotIn(b"disabled", page)
 
     @quiet
     def test_a_provider_that_misdescribes_itself_is_not_used(self):
@@ -1333,7 +1340,7 @@ class AdministrationTests(unittest.TestCase):
         code, out, err = self.run_main("user", "list")
         self.assertEqual(code, 0)
         self.assertIn("ada@acme.dev", out)
-        self.assertIn("brought the database up to date (schema 1 to 2)", err)
+        self.assertIn("brought the database up to date (schema 1 to 3)", err)
         self.assertNotIn("brought the database", self.run_main("user", "list")[2], "once")
         team = team_main.open_team(team_main.load_settings(str(self.config)))
         team.db.run("UPDATE meta SET value = '99' WHERE key = 'schema'")
@@ -1458,6 +1465,613 @@ class StoppingTests(unittest.TestCase):
         self.server.send_signal(signal.SIGINT)
         self.assertEqual(self.server.wait(timeout=20), 0)
         self.assertIn("memscan Team stopped (SIGINT): every request under way had finished.", self.log.read_text())
+
+
+# --- Repository access, editing, rules and keys over HTTP -------------------------------------------------
+
+
+class RepositoryAccessTests(unittest.TestCase):
+    """Endpoint by endpoint: someone who may not work in a repository gets nothing of it, and cannot tell a
+    proposal there from one that never existed."""
+
+    def setUp(self):
+        self.live = LiveTeam()
+        self.live.__enter__()
+        self.addCleanup(self.live.__exit__, None, None, None)
+        live = self.live
+        _, self.api_token = live.team.add_repo("acme/api")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.ada = live.sign_in()
+            for slug, token, text in (
+                ("acme/web", live.token, "Web uses pnpm."),
+                ("acme/api", self.api_token, "The API speaks JSON."),
+            ):
+                live.call("POST", f"/api/v1/repos/{slug}/snapshot", snapshot(memories=[memory(text)]), token=token)
+            self.web_p = self.propose("acme/web", "Web proposal waiting.")
+            self.api_p = self.propose("acme/api", "API proposal waiting.")
+            self.set_repos(live.mei, ["acme/api"])
+            self.set_repos(live.grace, ["acme/web"])
+            self.mei, self.grace = live.sign_in("mei@acme.dev"), live.sign_in("grace@acme.dev")
+
+    def propose(self, slug, text, session=None):
+        body = {"proposals": [{"text": text}]}
+        return self.live.call("POST", f"/api/v1/repos/{slug}/proposals", body, session=session or self.ada)[1][
+            "results"
+        ][0]["id"]
+
+    def set_repos(self, person, repos):
+        status, body, _ = self.live.call("POST", f"/api/users/{person['id']}", {"repos": repos}, session=self.ada)
+        self.assertEqual((status, body["user"]["repos"]), (200, repos))
+
+    def get(self, path, session):
+        return self.live.call("GET", path, session=session)[:2]
+
+    @quiet
+    def test_only_an_administrator_sets_access_and_it_is_logged(self):
+        live = self.live
+        target = f"/api/users/{live.mei['id']}"
+        self.assertEqual(live.call("POST", target, {"repos": ["*"]}, session=self.mei)[0], 403)
+        self.assertEqual(live.call("POST", target, {"repos": ["*"]}, session=self.grace)[0], 403)
+        for bad in ("acme/api", [], ["not a name!"], [7]):
+            self.assertEqual(live.call("POST", target, {"repos": bad}, session=self.ada)[0], 400, bad)
+        self.assertEqual(live.call("POST", "/api/users/99999", {"repos": ["*"]}, session=self.ada)[0], 404)
+        self.assertEqual(self.get("/api/me", self.mei)[1]["user"]["repos"], ["acme/api"], "nothing above changed it")
+        rows = [e for e in live.team.events() if e["action"] == "user.access"]
+        self.assertEqual(
+            [(e["actor"], e["subject"], e["detail"]) for e in rows],
+            [("ada@acme.dev", "grace@acme.dev", "acme/web"), ("ada@acme.dev", "mei@acme.dev", "acme/api")],
+        )
+        people = {u["email"]: u["repos"] for u in self.get("/api/users", self.ada)[1]["users"]}
+        self.assertEqual(people, {"ada@acme.dev": ["*"], "grace@acme.dev": ["acme/web"], "mei@acme.dev": ["acme/api"]})
+        # A role change and access in one request both happen.
+        status, body, _ = live.call("POST", target, {"repos": ["acme/*"], "role": "reviewer"}, session=self.ada)
+        self.assertEqual((status, body["user"]["repos"], body["user"]["role"]), (200, ["acme/*"], "reviewer"))
+
+    @quiet
+    def test_a_refused_change_to_a_person_changes_nothing_about_them(self):
+        """Access and a role can be sent together. If either is refused, neither is applied."""
+        live = self.live
+
+        def person(who):
+            found = next(u for u in self.get("/api/users", self.ada)[1]["users"] if u["id"] == who["id"])
+            return found["role"], found["repos"], found["disabled"]
+
+        target, before = f"/api/users/{live.mei['id']}", len(live.team.events())
+        for refused in (
+            {"repos": ["acme/web"], "role": "owner"},  # no such role
+            {"repos": ["not a name!"], "role": "reviewer"},  # no such pattern
+            {"repos": [], "disabled": True},
+            {"repos": ["acme/web"], "role": 7},
+        ):
+            self.assertEqual(live.call("POST", target, refused, session=self.ada)[0], 400, refused)
+            self.assertEqual(person(live.mei), ("member", ["acme/api"], 0), refused)
+        # The only administrator cannot be demoted, so the access sent with that is not applied either.
+        me = f"/api/users/{live.ada['id']}"
+        self.assertEqual(live.call("POST", me, {"repos": ["acme/web"], "role": "member"}, session=self.ada)[0], 409)
+        self.assertEqual(live.team.user(live.ada["id"])["repos"], '["*"]')
+        self.assertEqual(len(live.team.events()), before, "and nothing was logged as changed")
+
+    @quiet
+    def test_the_overview_lists_and_search_hold_only_what_a_person_may_see(self):
+        seen = self.get("/api/overview", self.mei)[1]
+        self.assertEqual([r["slug"] for r in seen["repos"]], ["acme/api"])
+        self.assertEqual(seen["totals"], {"repos": 1, "memories": 1, "open": 1, "failing": 0})
+        everything = self.get("/api/overview", self.ada)[1]
+        self.assertEqual(everything["totals"], {"repos": 2, "memories": 2, "open": 2, "failing": 0})
+
+        for status in ("open", "all"):
+            page = self.get(f"/api/proposals?status={status}", self.mei)[1]
+            self.assertEqual(
+                ([p["id"] for p in page["proposals"]], page["total"], page["more"]), ([self.api_p], 1, False)
+            )
+        named = self.get("/api/proposals?status=all&repo=acme/web", self.mei)[1]
+        self.assertEqual(
+            (named["proposals"], named["total"]), ([], 0), "asking for the repository by name finds nothing"
+        )
+        paged = self.get(f"/api/proposals?status=all&before={self.api_p + 50}&limit=200", self.mei)[1]
+        self.assertEqual([p["id"] for p in paged["proposals"]], [self.api_p])
+        self.assertEqual(self.get("/api/proposals?status=all", self.ada)[1]["total"], 2)
+
+        found = self.get("/api/memories", self.mei)[1]
+        self.assertEqual(([m["repo"] for m in found["memories"]], found["total"]), (["acme/api"], 1))
+        for query in ("?q=pnpm", "?repo=acme/web", "?q=web"):
+            hidden = self.get("/api/memories" + query, self.mei)[1]
+            self.assertEqual((hidden["memories"], hidden["total"]), ([], 0), query)
+        # The same holds for a sign-in key used as a bearer token.
+        by_key = self.live.call("GET", "/api/overview", token=self.live.keys["mei@acme.dev"])[1]
+        self.assertEqual([r["slug"] for r in by_key["repos"]], ["acme/api"])
+
+    @quiet
+    def test_an_unseen_proposal_or_repository_answers_exactly_like_one_that_never_existed(self):
+        live = self.live
+        never = self.get("/api/proposals/999999", self.mei)
+        self.assertEqual(never, (404, {"ok": False, "error": "no such proposal"}))
+        self.assertEqual(self.get(f"/api/proposals/{self.web_p}", self.mei), never)
+        self.assertEqual(self.get(f"/api/proposals/{self.api_p}", self.mei)[0], 200)
+
+        # Reviewing and editing: grace may review, but not in acme/api.
+        for verdict in ("approve", "reject"):
+            for unseen in (self.api_p, 999999):
+                answer = live.call("POST", f"/api/proposals/{unseen}/review", {"verdict": verdict}, session=self.grace)[
+                    :2
+                ]
+                self.assertEqual(answer, never, (verdict, unseen))
+        for unseen in (self.web_p, 999999):
+            answer = live.call("POST", f"/api/proposals/{unseen}/edit", {"text": "Something else."}, session=self.mei)[
+                :2
+            ]
+            self.assertEqual(answer, never, unseen)
+        self.assertEqual({p["status"] for p in live.team.proposals("all")}, {"open"}, "nothing was decided or changed")
+        self.assertEqual(live.team.proposal(self.web_p)["body"], "Web proposal waiting.")
+
+        nowhere = self.get("/api/repos/acme/none", self.mei)
+        self.assertEqual(nowhere, (404, {"ok": False, "error": "no such repository"}))
+        self.assertEqual(self.get("/api/repos/acme/web", self.mei), nowhere)
+        body = {"proposals": [{"text": "Proposed where I may not work."}]}
+        for slug in ("acme/web", "acme/none"):
+            self.assertEqual(live.call("POST", f"/api/v1/repos/{slug}/proposals", body, session=self.mei)[:2], nowhere)
+            by_key = live.call("POST", f"/api/v1/repos/{slug}/proposals", body, token=live.keys["mei@acme.dev"])[:2]
+            self.assertEqual(by_key, nowhere)
+        self.assertEqual(len(live.team.proposals("all")), 2)
+
+        # Where they may work, everything works.
+        detail = self.get("/api/repos/acme/api", self.mei)
+        self.assertEqual((detail[0], [m["body"] for m in detail[1]["memories"]]), (200, ["The API speaks JSON."]))
+        self.assertGreater(self.propose("acme/api", "Proposed where I may work.", self.mei), self.api_p)
+        approved = live.call("POST", f"/api/proposals/{self.web_p}/review", {"verdict": "approve"}, session=self.grace)
+        self.assertEqual((approved[0], approved[1]["proposal"]["status"]), (200, "approved"))
+
+    @quiet
+    def test_rules_for_other_repositories_are_not_shown(self):
+        live = self.live
+        for rule in (
+            {"repo": "acme/web", "note": "web"},
+            {"repo": "acme/api", "note": "api"},
+            {"repo": "*", "note": "all"},
+        ):
+            self.assertEqual(live.call("POST", "/api/rules", rule, session=self.ada)[0], 200)
+        notes = lambda session: [r["note"] for r in self.get("/api/rules", session)[1]["rules"]]  # noqa: E731
+        self.assertEqual(
+            (notes(self.mei), notes(self.grace), notes(self.ada)),
+            (["api", "all"], ["web", "all"], ["web", "api", "all"]),
+        )
+        # A rule may not name a reviewer who cannot reach what it covers.
+        refused = live.call(
+            "POST", "/api/rules", {"repo": "acme/api", "reviewers": ["grace@acme.dev"]}, session=self.ada
+        )
+        self.assertEqual(refused[0], 400)
+        self.assertIn("may not work in any repository this rule covers", refused[1]["error"])
+
+
+class ReviewDeskTests(unittest.TestCase):
+    @quiet
+    def test_a_proposal_is_edited_over_http_by_those_who_may(self):
+        with LiveTeam() as live:
+            zoe = live.team.add_user("zoe@acme.dev", "Zoe", "member")
+            live.keys["zoe@acme.dev"] = live.team.new_key(zoe["id"])
+            mei, grace, other = (
+                live.sign_in("mei@acme.dev"),
+                live.sign_in("grace@acme.dev"),
+                live.sign_in("zoe@acme.dev"),
+            )
+            body = {"proposals": [{"text": "Use tabs.", "paths": ["src/**"]}]}
+            first = live.call("POST", "/api/v1/repos/acme/web/proposals", body, session=mei)[1]["results"][0]["id"]
+            path = f"/api/proposals/{first}/edit"
+            self.assertEqual(live.call("POST", path, {"text": "Use spaces."}, session=other)[0], 403)
+            self.assertEqual(live.call("POST", path, {"text": "Use spaces."})[0], 401)
+            no_csrf = live.call("POST", path, {"text": "Use spaces."}, headers={"Cookie": mei[0]})
+            self.assertEqual(no_csrf[0], 403, "a change from a browser needs the session's token, as everywhere")
+            self.assertEqual(live.call("POST", path, {"words": "Use spaces."}, session=mei)[0], 400)
+
+            status, answer, _ = live.call(
+                "POST", path, {"text": "Use tabs in Makefiles.", "type": "convention"}, session=mei
+            )
+            edited = answer["proposal"]
+            self.assertEqual(
+                (status, edited["body"], edited["type"], edited["paths"]),
+                (200, "Use tabs in Makefiles.", "convention", ["src/**"]),
+            )
+            self.assertGreater(edited["id"], first)
+            self.assertEqual(live.call("GET", f"/api/proposals/{first}", session=mei)[0], 404, "the old one is gone")
+            again = live.call("POST", f"/api/proposals/{edited['id']}/edit", {"expires": "2099-12-31"}, session=grace)[
+                1
+            ]
+            self.assertEqual(
+                (again["proposal"]["expires"], again["proposal"]["author"]), ("2099-12-31", "grace@acme.dev")
+            )
+            mine = live.call(
+                "POST", f"/api/proposals/{again['proposal']['id']}/review", {"verdict": "approve"}, session=grace
+            )
+            self.assertEqual(mine[0], 409, "whoever edits it cannot be the one to approve it")
+            rows = [(e["actor"], e["detail"]) for e in live.team.events() if e["action"] == "proposal.edited"]
+            self.assertEqual(
+                rows, [("grace@acme.dev", f"replaces #{edited['id']}"), ("mei@acme.dev", f"replaces #{first}")]
+            )
+
+    @quiet
+    def test_an_administrator_sees_and_revokes_someone_else_s_keys_but_never_a_key(self):
+        with LiveTeam() as live:
+            ada, grace = live.sign_in(), live.sign_in("grace@acme.dev")
+            laptop = live.call("POST", f"/api/users/{live.mei['id']}/keys", {"label": "laptop"}, session=ada)[1]["key"]
+            path = f"/api/users/{live.mei['id']}/keys"
+            status, body, _ = live.call("GET", path, session=ada)
+            self.assertEqual((status, body["user"]["email"]), (200, "mei@acme.dev"))
+            self.assertEqual([sorted(k) for k in body["keys"]], [["created", "id", "label", "last_used"]] * 2)
+            self.assertEqual([k["label"] for k in body["keys"]], ["", "laptop"])
+            sent = json.dumps(body)
+            for secret in (laptop, live.keys["mei@acme.dev"], "mst_u_", "hash"):
+                self.assertNotIn(secret, sent)
+            self.assertEqual(live.call("GET", path, session=grace)[0], 403)
+            self.assertEqual(
+                live.call("GET", path, token=live.keys["mei@acme.dev"])[0], 403, "not even their own, this way"
+            )
+            self.assertEqual(live.call("GET", "/api/users/99999/keys", session=ada)[0], 404)
+
+            number = body["keys"][1]["id"]
+            self.assertEqual(live.call("DELETE", f"/api/keys/{number}", session=ada)[0], 200)
+            self.assertEqual([k["label"] for k in live.call("GET", path, session=ada)[1]["keys"]], [""])
+            self.assertEqual(live.call("GET", "/api/v1/whoami", token=laptop)[0], 401)
+            last = live.team.events(limit=1)[0]
+            self.assertEqual(
+                (last["actor"], last["action"], last["subject"]), ("ada@acme.dev", "key.revoked", "mei@acme.dev")
+            )
+
+    @quiet
+    def test_a_rule_is_changed_in_place_over_http(self):
+        with LiveTeam() as live:
+            ada, grace, mei = live.sign_in(), live.sign_in("grace@acme.dev"), live.sign_in("mei@acme.dev")
+            rule = live.call("POST", "/api/rules", {"repo": "acme/web", "min_approvals": 2}, session=ada)[1]["rule"]
+            body = {"proposals": [{"text": "Background jobs must be idempotent."}]}
+            made = live.call("POST", "/api/v1/repos/acme/web/proposals", body, session=mei)[1]["results"][0]["id"]
+            live.call("POST", f"/api/proposals/{made}/review", {"verdict": "approve"}, session=grace)
+            path = f"/api/rules/{rule['id']}"
+            self.assertEqual(live.call("POST", path, {"repo": "acme/web"}, session=grace)[0], 403)
+            for bad in (
+                {"repo": "acme web"},
+                {"min_approvals": 99},
+                {"min_aprovals": 1},
+                {"reviewers": ["ghost@acme.dev"]},
+            ):
+                self.assertEqual(live.call("POST", path, bad, session=ada)[0], 400, bad)
+            self.assertEqual(live.call("POST", "/api/rules/999", {"repo": "*"}, session=ada)[0], 404)
+            self.assertEqual(live.team.rules()[0]["min_approvals"], 2)
+            self.assertEqual(live.team.proposal(made)["status"], "open")
+
+            status, answer, _ = live.call(
+                "POST", path, {"repo": "acme/web", "min_approvals": 1, "note": "one"}, session=ada
+            )
+            self.assertEqual(
+                (status, answer["rule"]["id"], answer["rule"]["min_approvals"], answer["rule"]["note"]),
+                (200, rule["id"], 1, "one"),
+            )
+            self.assertEqual(len(live.team.rules()), 1)
+            self.assertEqual(live.team.proposal(made)["status"], "approved", "open proposals were checked again")
+            self.assertIn("rule.changed", [e["action"] for e in live.team.events()])
+
+
+# --- Single sign-on with groups ---------------------------------------------------------------------------
+
+GROUPS = (("memory-admins", "admin"), ("leads", "reviewer"), ("eng", "member"))
+
+
+class GroupSignOnTests(unittest.TestCase):
+    """The identity provider's groups decide who gets in and as what. The fake provider sends whatever
+    `groups` a test asks for, of whatever type."""
+
+    setUp = SingleSignOnTests.setUp
+    live = SingleSignOnTests.live
+    begin = SingleSignOnTests.begin
+    claims = SingleSignOnTests.claims
+    finish = SingleSignOnTests.finish
+
+    def sso(self, live, email, **claims):
+        """One whole sign-in. Returns (status, the page, the session cookie if there is one)."""
+        query, cookie = self.begin(live)
+        self.claims(query, email=email, **claims)
+        status, page, headers = self.finish(live, query, cookie)
+        return status, page, headers.get("set-cookie", "").split(";")[0] if status == 200 else ""
+
+    def role(self, live, email):
+        user = live.team.user_by_email(email)
+        return (user["role"], bool(user["disabled"])) if user else None
+
+    @quiet
+    def test_the_highest_role_a_person_s_groups_give_is_theirs_at_every_sign_in(self):
+        live = self.live(groups_claim="groups", roles=GROUPS)
+        status, _, session = self.sso(live, "grace@acme.dev", groups=["eng", "sales"])
+        self.assertEqual((status, self.role(live, "grace@acme.dev")), (200, ("member", False)))
+        self.assertEqual(live.call("GET", "/api/me", headers={"Cookie": session})[1]["user"]["role"], "member")
+        changed = next(e for e in live.team.events() if e["action"] == "user.changed")
+        self.assertEqual(
+            (changed["actor"], changed["subject"], changed["detail"]),
+            ("sso", "grace@acme.dev", "role=member disabled=0"),
+        )
+        before = len(live.team.events())
+        self.sso(live, "grace@acme.dev", groups=["eng"])
+        self.assertEqual(
+            [e["action"] for e in live.team.events()[: len(live.team.events()) - before]],
+            ["signin"],
+            "no change, no row",
+        )
+
+        self.assertEqual(self.sso(live, "grace@acme.dev", groups=["eng", "memory-admins", "leads"])[0], 200)
+        self.assertEqual(self.role(live, "grace@acme.dev"), ("admin", False))
+        self.assertEqual(self.sso(live, "grace@acme.dev", groups="leads")[0], 200, "one group, sent as a string")
+        self.assertEqual(self.role(live, "grace@acme.dev"), ("reviewer", False))
+        # Another claim name, as providers that namespace their claims use.
+        other = self.live(groups_claim="https://acme.dev/groups", roles=GROUPS)
+        self.assertEqual(self.sso(other, "mei@acme.dev", **{"https://acme.dev/groups": ["leads"]})[0], 200)
+        self.assertEqual(self.role(other, "mei@acme.dev"), ("reviewer", False))
+        self.assertEqual(
+            self.sso(other, "mei@acme.dev", groups=["memory-admins"])[0], 403, "the claim that was named, only"
+        )
+
+    @quiet
+    def test_someone_no_group_vouches_for_is_shut_out_and_let_back_when_one_does(self):
+        live = self.live(groups_claim="groups", roles=GROUPS)
+        key = live.keys["mei@acme.dev"]
+        session = live.sign_in("mei@acme.dev")
+        for nothing in (["sales"], [], None, 7, {"eng": True}, [["eng"]], ["ENG"], "x" * 300):
+            status, page, _ = self.sso(live, "mei@acme.dev", groups=nothing)
+            self.assertEqual(status, 403, repr(nothing))
+            self.assertIn(b"none of your groups at the identity provider gives access", page)
+        self.assertEqual(self.role(live, "mei@acme.dev"), ("member", True), "the account is disabled")
+        self.assertEqual(live.call("GET", "/api/me", session=session)[0], 401, "its session ended")
+        self.assertEqual(live.team.keys(live.mei["id"]), [], "and its keys are gone, not just refused")
+        self.assertIsNone(live.team.authenticate(key))
+        out = [e for e in live.team.events() if e["action"] == "user.shut_out"]
+        self.assertEqual((out[-1]["actor"], out[-1]["subject"]), ("sso", "mei@acme.dev"))
+        self.assertIn("1 key(s) revoked", out[-1]["detail"])
+
+        status, _, session = self.sso(live, "mei@acme.dev", groups=["leads"])
+        self.assertEqual(
+            (status, self.role(live, "mei@acme.dev")), (200, ("reviewer", False)), "the provider vouches again"
+        )
+        self.assertEqual(live.call("GET", "/api/me", headers={"Cookie": session})[0], 200)
+        # Someone an administrator disabled by hand stays out, whatever their groups say.
+        live.team.update_user(live.grace["id"], disabled=True, actor="ada@acme.dev")
+        status, page, _ = self.sso(live, "grace@acme.dev", groups=["memory-admins"])
+        self.assertEqual((status, self.role(live, "grace@acme.dev")), (403, ("reviewer", True)))
+        self.assertIn(b"has been disabled", page)
+
+    @quiet
+    def test_accounts_are_made_for_mapped_groups_only_where_that_is_switched_on(self):
+        closed = self.live(groups_claim="groups", roles=GROUPS, allowed_domains=("acme.dev",))
+        status, page, _ = self.sso(closed, "new@acme.dev", groups=["eng"])
+        self.assertEqual((status, self.role(closed, "new@acme.dev")), (403, None))
+        self.assertIn(b"you have not been added to this server", page)
+
+        made = self.live(groups_claim="groups", roles=GROUPS, allowed_domains=("acme.dev",), create_accounts=True)
+        self.assertEqual(self.sso(made, "new@acme.dev", groups=["sales", "leads"], name="New Person")[0], 200)
+        self.assertEqual(self.role(made, "new@acme.dev"), ("reviewer", False))
+        added = next(e for e in made.team.events() if e["action"] == "user.added")
+        self.assertEqual((added["actor"], added["subject"], added["detail"]), ("sso", "new@acme.dev", "reviewer"))
+        self.assertEqual(self.sso(made, "nobody@acme.dev", groups=["sales"])[0], 403)
+        self.assertIsNone(self.role(made, "nobody@acme.dev"), "no group, no account")
+        self.assertEqual(self.sso(made, "eve@elsewhere.example", groups=["memory-admins"])[0], 403)
+        self.assertIsNone(self.role(made, "eve@elsewhere.example"), "a mapped group in another domain is not enough")
+
+    @quiet
+    def test_the_only_administrator_is_neither_demoted_nor_let_in_as_one(self):
+        live = self.live(groups_claim="groups", roles=GROUPS)
+        key = live.keys["ada@acme.dev"]
+        status, page, _ = self.sso(live, "ada@acme.dev", groups=["eng"])
+        self.assertEqual((status, self.role(live, "ada@acme.dev")), (403, ("admin", False)))
+        self.assertIn(b"you are the only one here", page)
+        self.assertEqual(live.call("GET", "/api/v1/whoami", token=key)[0], 200, "nothing was taken from them yet")
+        status, _, _ = self.sso(live, "ada@acme.dev", groups=[])
+        self.assertEqual((status, self.role(live, "ada@acme.dev")), (403, ("admin", False)), "the account is kept")
+        self.assertIsNone(live.team.authenticate(key), "but no key and no session is left to it")
+        self.assertIn("user.kept", [e["action"] for e in live.team.events()])
+        self.assertEqual(self.sso(live, "ada@acme.dev", groups=["memory-admins"])[0], 200)
+
+    @quiet
+    def test_groups_change_nothing_about_an_account_that_belongs_to_another_identity(self):
+        """An account belongs to the identity that first signed in to it. Someone else the provider gives
+        the same address to is refused before their groups are looked at, so they can neither change the
+        account's role, nor have it shut out, nor bring it back."""
+        live = self.live(groups_claim="groups", roles=GROUPS)
+        key = live.keys["mei@acme.dev"]
+        self.assertEqual(self.sso(live, "mei@acme.dev", groups=["eng"])[0], 200)
+        before = len(live.team.events())
+        for groups in (["memory-admins"], ["leads"], [], None):
+            status, page, _ = self.sso(live, "mei@acme.dev", groups=groups, sub="someone-else")
+            self.assertEqual(status, 403, repr(groups))
+            self.assertIn(b"linked to a different identity at the provider", page)
+            self.assertEqual(self.role(live, "mei@acme.dev"), ("member", False), repr(groups))
+        self.assertIsNotNone(live.team.authenticate(key), "its key still works")
+        self.assertEqual(len(live.team.keys(live.mei["id"])), 1)
+        self.assertEqual(
+            {e["action"] for e in live.team.events()[: len(live.team.events()) - before]},
+            {"signin.failed"},
+            "nothing about the account changed",
+        )
+        # Shut out by its own identity's groups, it is not brought back by someone else's.
+        self.assertEqual(self.sso(live, "mei@acme.dev", groups=[])[0], 403)
+        self.assertEqual(self.role(live, "mei@acme.dev"), ("member", True))
+        self.assertEqual(self.sso(live, "mei@acme.dev", groups=["memory-admins"], sub="someone-else")[0], 403)
+        self.assertEqual(self.role(live, "mei@acme.dev"), ("member", True))
+        self.assertEqual(self.sso(live, "mei@acme.dev", groups=["leads"])[0], 200, "its own identity is")
+        self.assertEqual(self.role(live, "mei@acme.dev"), ("reviewer", False))
+
+    @quiet
+    def test_with_require_people_sign_in_through_the_provider_and_keys_are_refused(self):
+        live = self.live(require=True)
+        config = live.call("GET", "/api/config")[1]
+        self.assertEqual((config["sso"], config["sso_only"]), (True, True))
+        refusal = "sign-in keys are not accepted here: people sign in through single sign-on"
+        for email in ("ada@acme.dev", "mei@acme.dev"):
+            key = live.keys[email]
+            self.assertEqual(
+                live.call("POST", "/api/session", {"key": key})[:2], (403, {"ok": False, "error": refusal})
+            )
+            for path in ("/api/v1/whoami", "/api/me", "/api/overview"):
+                self.assertEqual(live.call("GET", path, token=key)[:2], (401, {"ok": False, "error": refusal}), path)
+            body = {"proposals": [{"text": "Sent with a key."}]}
+            self.assertEqual(live.call("POST", "/api/v1/repos/acme/web/proposals", body, token=key)[0], 401)
+        self.assertEqual(live.team.proposals("all"), [])
+        # A repository's token is not a person's key.
+        self.assertEqual(live.call("GET", "/api/v1/whoami", token=live.token)[1]["kind"], "repository")
+        self.assertEqual(live.call("POST", "/api/v1/repos/acme/web/snapshot", snapshot(), token=live.token)[0], 200)
+        # Through the provider, everything works.
+        status, _, session = self.sso(live, "ada@acme.dev")
+        self.assertEqual(status, 200)
+        self.assertEqual(live.call("GET", "/api/me", headers={"Cookie": session})[1]["user"]["email"], "ada@acme.dev")
+        # Without `require`, keys work beside single sign-on as they always did.
+        both = self.live()
+        self.assertFalse(both.call("GET", "/api/config")[1]["sso_only"])
+        self.assertEqual(both.call("GET", "/api/v1/whoami", token=both.keys["mei@acme.dev"])[0], 200)
+        self.assertEqual(both.call("POST", "/api/session", {"key": both.keys["mei@acme.dev"]})[0], 200)
+
+
+class NewSettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="memscan-team-settings-")).resolve()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.config = self.dir / "team.toml"
+
+    def load(self, text, env=None):
+        self.config.write_text(text)
+        return team_main.load_settings(str(self.config), env or {})
+
+    def run_main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = team_main.main(["--config", str(self.config), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_group_settings_are_checked_when_the_server_starts(self):
+        base = '[oidc]\nissuer = "https://id.acme.dev"\nclient_id = "c"\nclient_secret = "s"\n'
+        roles = '[oidc.roles]\n"memory-admins" = "admin"\neng = "member"\n'
+        s = self.load(
+            base
+            + 'groups_claim = "groups"\nallowed_domains = ["acme.dev"]\ncreate_accounts = true\nrequire = true\n'
+            + roles
+        )
+        self.assertEqual((s.oidc.groups_claim, s.oidc.create_accounts, s.oidc.require), ("groups", True, True))
+        self.assertEqual(s.oidc.roles, (("eng", "member"), ("memory-admins", "admin")))
+        self.assertEqual(s.oidc.role_for(["eng", "memory-admins"]), "admin")
+        plain = self.load(base)
+        self.assertEqual(
+            (plain.oidc.groups_claim, plain.oidc.roles, plain.oidc.create_accounts, plain.oidc.require),
+            ("", (), False, False),
+        )
+        self.assertTrue(
+            self.load(base + "require = true\n").oidc.require,
+            "on its own: people the administrator added, by the provider only",
+        )
+
+        many = "".join(f'"g{i}" = "member"\n' for i in range(201))
+        for bad, why in (
+            (base + 'groups_claim = "groups"\n', "go together"),
+            (base + roles, "go together"),
+            (base + "groups_claim = 5\n" + roles, "name of a claim"),
+            (base + 'groups_claim = "two words"\n' + roles, "name of a claim"),
+            (base + 'groups_claim = "groups"\n[oidc.roles]\neng = "owner"\n', "'admin', 'reviewer' or 'member'"),
+            (base + 'groups_claim = "groups"\n[oidc.roles]\neng = 3\n', "'admin', 'reviewer' or 'member'"),
+            (base + f'groups_claim = "groups"\n[oidc.roles]\n"{"g" * 201}" = "member"\n', "up to 200 characters"),
+            (base + 'groups_claim = "groups"\n[oidc.roles]\n' + many, "more than 200 groups"),
+            (base + 'groups_claim = "groups"\nroles = ["eng"]\n', "is a table"),
+            (base + "create_accounts = true\n", "needs groups_claim"),
+            (base + 'groups_claim = "groups"\ncreate_accounts = true\n' + roles, "needs allowed_domains"),
+            (base + 'require = "yes"\n', "true or false"),
+            (base + 'groups_claim = "groups"\ncreate_accounts = 1\n' + roles, "true or false"),
+        ):
+            with self.assertRaises(team_main.ConfigError, msg=bad) as refused:
+                self.load(bad)
+            self.assertIn(why, str(refused.exception))
+
+    def test_how_long_a_repository_may_be_quiet_is_a_setting(self):
+        self.assertEqual(self.load('data = "data"\n').stale_days, 7)
+        s = self.load('data = "data"\n[notify]\nstale_days = 0\n')
+        self.assertEqual((s.stale_days, s.notify), (0, {"slack_url": "", "webhook_url": "", "webhook_secret": ""}))
+        team = team_main.open_team(self.load('data = "data"\n[notify]\nstale_days = 30\n'))
+        self.addCleanup(team.db.close)
+        self.assertEqual(team.stale_days, 30)
+        for bad in ("-1", "3651", '"7"', "true", "1.5"):
+            with self.assertRaises(team_main.ConfigError, msg=bad) as refused:
+                self.load(f'data = "data"\n[notify]\nstale_days = {bad}\n')
+            self.assertIn("stale_days", str(refused.exception))
+
+    def test_access_is_set_from_the_command_line_and_logged(self):
+        self.config.write_text('data = "data"\n')
+        for email, role in (("ada@acme.dev", "admin"), ("mei@acme.dev", "member")):
+            self.assertEqual(self.run_main("user", "add", email, "--role", role)[0], 0)
+        code, out, _ = self.run_main("user", "repos", "mei@acme.dev", "acme/web", "acme/tools-*")
+        self.assertEqual((code, out.strip()), (0, "mei@acme.dev may work in: acme/tools-* acme/web"))
+        self.assertRegex(
+            self.run_main("user", "list")[1],
+            r"mei@acme\.dev +member +active +1 key\(s\) +\(only acme/tools-\* acme/web\)",
+        )
+        self.assertNotIn(
+            "only", self.run_main("user", "list")[1].splitlines()[0], "an administrator has every repository"
+        )
+        self.assertIn(
+            "administrators may work in every repository", self.run_main("user", "repos", "ada@acme.dev", "x/y")[1]
+        )
+        for bad in (("mei@acme.dev", "not a name!"), ("nobody@acme.dev", "*")):
+            code, out, err = self.run_main("user", "repos", *bad)
+            self.assertEqual((code, out), (2, ""), bad)
+            self.assertEqual(len(err.strip().splitlines()), 1)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            team_main.main(["--config", str(self.config), "user", "repos", "mei@acme.dev"])
+        code, out, _ = self.run_main("audit")
+        rows = [
+            (r["actor"], r["subject"], r["detail"])
+            for r in csv.DictReader(io.StringIO(out))
+            if r["action"] == "user.access"
+        ]
+        self.assertEqual(rows, [("cli", "mei@acme.dev", "acme/tools-* acme/web"), ("cli", "ada@acme.dev", "x/y")])
+
+    def test_where_keys_are_refused_the_command_line_does_not_hand_one_out_as_if_it_worked(self):
+        oidc = '[oidc]\nissuer = "https://id.acme.dev"\nclient_id = "c"\nclient_secret = "s"\nrequire = true\n'
+        self.config.write_text('data = "data"\n' + oidc)
+        code, out, _ = self.run_main("user", "add", "ada@acme.dev", "--role", "admin")
+        self.assertEqual((code, out.strip()), (0, "Added ada@acme.dev as admin. They sign in through single sign-on."))
+        code, out, err = self.run_main("user", "key", "ada@acme.dev")
+        self.assertEqual(code, 0)
+        self.assertIn("Sign-in keys are refused on this server", err)
+
+
+@unittest.skipUnless(os.name == "posix", "the server process is stopped with a signal")
+class QuietRepositoryProcessTests(unittest.TestCase):
+    def test_a_running_server_reports_a_repository_that_has_stopped_pushing(self):
+        directory = Path(tempfile.mkdtemp(prefix="memscan-team-quiet-")).resolve()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        receiver = Receiver()
+        self.addCleanup(receiver.close)
+        config = directory / "team.toml"
+        config.write_text(f'data = "data"\nport = 0\n[notify]\nwebhook = "{receiver.url}/hook"\nstale_days = 3\n')
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(team_main.main(["--config", str(config), "repo", "add", "acme/web"]), 0)
+        with contextlib.closing(sqlite3.connect(directory / "data" / "team.sqlite3")) as conn:
+            conn.execute("UPDATE repos SET created = '2000-01-01T00:00:00Z'")
+            conn.commit()
+        root = Path(helpers.SRC).parent
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(helpers.SRC), str(root / "team")])}
+        log = directory / "server.log"
+        with log.open("w") as out:
+            server = subprocess.Popen(
+                [sys.executable, "-m", "memscan_team", "--config", str(config), "serve"],
+                stdout=subprocess.DEVNULL,
+                stderr=out,
+                env=env,
+                cwd=directory,
+            )
+        try:
+            until = time.monotonic() + 120
+            while not receiver.requests and time.monotonic() < until and server.poll() is None:
+                time.sleep(0.05)
+            self.assertTrue(receiver.requests, f"nothing was reported:\n{log.read_text()}")
+            path, _, body = receiver.requests[0]
+            note = json.loads(body)
+            self.assertEqual((path, note["event"], note["repo"]), ("/hook", "repo.stale", "acme/web"))
+            self.assertIn("has never pushed a snapshot", note["text"])
+        finally:
+            server.send_signal(signal.SIGTERM)
+            self.assertEqual(server.wait(timeout=120), 0)
+        self.assertIn("memscan Team stopped (SIGTERM)", log.read_text())
+        self.assertNotIn("Traceback", log.read_text())
 
 
 if __name__ == "__main__":

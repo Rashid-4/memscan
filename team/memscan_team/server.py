@@ -39,7 +39,7 @@ from urllib.parse import parse_qsl, urlsplit
 from memscan.memory.entry import inline
 
 from . import __version__
-from .core import MAX_PAGE, PAGE, SESSION_SECONDS, Actor, Team, TeamError
+from .core import MAX_PAGE, PAGE, SESSION_SECONDS, Actor, Team, TeamError, access_patterns, repos_of
 from .oidc import Oidc, OidcError, ProviderError, StaleSignIn
 from .ratelimit import RateLimiter
 
@@ -51,6 +51,9 @@ MAX_CONTAINERS = 400_000  # objects and lists in one request body, counted befor
 MAX_CONNECTIONS = 256
 REQUEST_SECONDS = 60  # one request from its first byte to its answer, and how long an idle connection is kept
 SHUTDOWN_SECONDS = 10.0  # how long requests under way are given to finish when the server is told to stop
+STALE_CHECK_SECONDS = 900.0  # how often repositories that have stopped pushing are looked for
+KEYS_REFUSED = "sign-in keys are not accepted here: people sign in through single sign-on"
+_OTHER_IDENTITY = "this address is linked to a different identity at the provider; ask an administrator to unlink it"
 # What http.server would otherwise answer with a page of its own. Its wording quotes the request; these do not.
 _REFUSALS = {
     400: "the request was not understood",
@@ -147,6 +150,11 @@ class App:
         self._busy: set[int] = set()
         self._busy_lock = threading.Lock()
 
+    @property
+    def keys_refused(self) -> bool:
+        """True where people may only sign in through the identity provider ([oidc] require)."""
+        return self.oidc is not None and self.oidc.config.require
+
     @contextlib.contextmanager
     def one_snapshot(self, repo_id: int) -> Iterator[None]:
         """A repository sends one snapshot at a time, so its token cannot be used to hold many large
@@ -200,6 +208,7 @@ ROUTES: list[tuple[str, re.Pattern[str], str, str, int]] = [
         ("GET", r"/api/proposals/(?P<id>\d{1,12})", "proposal", "person", 0),
         ("POST", r"/api/proposals/(?P<id>\d{1,12})/review", "review", "reviewer", MAX_BODY),
         ("POST", r"/api/proposals/(?P<id>\d{1,12})/reopen", "reopen", "admin", MAX_BODY),
+        ("POST", r"/api/proposals/(?P<id>\d{1,12})/edit", "edit", "person", MAX_BODY),
         ("GET", r"/api/memories", "memories", "person", 0),
         ("GET", r"/api/events", "events", "admin", 0),
         ("GET", r"/api/events\.csv", "events_csv", "admin", 0),
@@ -207,10 +216,12 @@ ROUTES: list[tuple[str, re.Pattern[str], str, str, int]] = [
         ("POST", r"/api/users", "add_user", "admin", MAX_BODY),
         ("POST", r"/api/users/(?P<id>\d{1,12})", "update_user", "admin", MAX_BODY),
         ("POST", r"/api/users/(?P<id>\d{1,12})/keys", "new_key", "person", MAX_BODY),
+        ("GET", r"/api/users/(?P<id>\d{1,12})/keys", "user_keys", "admin", 0),
         ("GET", r"/api/keys", "keys", "person", 0),
         ("DELETE", r"/api/keys/(?P<id>\d{1,12})", "revoke_key", "person", 0),
         ("GET", r"/api/rules", "rules", "person", 0),
         ("POST", r"/api/rules", "add_rule", "admin", MAX_BODY),
+        ("POST", r"/api/rules/(?P<id>\d{1,12})", "update_rule", "admin", MAX_BODY),
         ("DELETE", r"/api/rules/(?P<id>\d{1,12})", "remove_rule", "admin", 0),
         ("POST", r"/api/repos", "add_repo", "admin", MAX_BODY),
         ("POST", r"/api/repos/" + _SLUG + r"/token", "rotate_token", "admin", MAX_BODY),
@@ -226,7 +237,10 @@ ROUTES: list[tuple[str, re.Pattern[str], str, str, int]] = [
 
 
 def _public_user(user: dict[str, Any]) -> dict[str, Any]:
-    return {k: user[k] for k in ("id", "email", "name", "role", "disabled", "created") if k in user}
+    out: dict[str, Any] = {k: user[k] for k in ("id", "email", "name", "role", "disabled", "created") if k in user}
+    # The repositories they may work in, as patterns. An administrator may work in all of them.
+    out["repos"] = list(repos_of(user))
+    return out
 
 
 class Api:
@@ -238,7 +252,12 @@ class Api:
     def config(self, r: Request) -> dict[str, Any]:
         """What the web app needs before anything else: how to sign in, and whether this browser already
         is. Asking is never an error, so a signed-out page load leaves nothing in the browser's console."""
-        out: dict[str, Any] = {"sso": self.app.oidc is not None, "version": __version__, "user": None}
+        out: dict[str, Any] = {
+            "sso": self.app.oidc is not None,
+            "sso_only": self.app.keys_refused,  # there is no sign-in key to ask for
+            "version": __version__,
+            "user": None,
+        }
         if r.via_session and r.actor is not None and r.actor.user is not None:
             out.update(user=_public_user(r.actor.user), csrf=r.csrf)
         return out
@@ -250,6 +269,8 @@ class Api:
         return {"status": "ok"}
 
     def sign_in(self, r: Request) -> dict[str, Any]:
+        if self.app.keys_refused:
+            raise TeamError(KEYS_REFUSED, 403)
         key = r.body.get("key") if isinstance(r.body, dict) else None
         actor = self.team.authenticate(key) if isinstance(key, str) else None
         if actor is None or actor.user is None:
@@ -275,7 +296,7 @@ class Api:
         return {"user": _public_user(r.user), "csrf": r.csrf, "sso": self.app.oidc is not None, "version": __version__}
 
     def overview(self, r: Request) -> dict[str, Any]:
-        return self.team.overview()
+        return self.team.overview(r.user)
 
     def proposals(self, r: Request) -> dict[str, Any]:
         """One page of a list of proposals, newest first, and how many the list holds in all. `before` is
@@ -284,15 +305,19 @@ class Api:
         if status not in _STATUSES:
             raise TeamError("unknown status")
         repo, limit = r.query.get("repo", "")[:420], max(1, min(r.number("limit", PAGE), MAX_PAGE))
-        found = self.team.proposals(status, repo, limit + 1, r.number("before"))
+        found = self.team.proposals(status, repo, limit + 1, r.number("before"), viewer=r.user)
         return {
             "proposals": found[:limit],
-            "total": self.team.count_proposals(status, repo),
+            "total": self.team.count_proposals(status, repo, viewer=r.user),
             "more": len(found) > limit,
         }
 
     def proposal(self, r: Request) -> dict[str, Any]:
-        return {"proposal": self.team.proposal_view(int(r.match["id"]))}
+        return {"proposal": self.team.proposal_view(int(r.match["id"]), r.user)}
+
+    def edit(self, r: Request) -> dict[str, Any]:
+        """Change a proposal that is waiting for review. Who may, and what, is the core's to say."""
+        return {"proposal": self.team.edit(int(r.match["id"]), r.user, r.body)}
 
     def review(self, r: Request) -> dict[str, Any]:
         body = r.body if isinstance(r.body, dict) else {}
@@ -311,8 +336,8 @@ class Api:
         query, repo = r.query.get("q", "")[:300], r.query.get("repo", "")[:420]
         limit = max(1, min(r.number("limit", PAGE), MAX_PAGE))
         return {
-            "memories": self.team.search(query, repo, limit, r.number("offset")),
-            "total": self.team.count_memories(query, repo),
+            "memories": self.team.search(query, repo, limit, r.number("offset"), viewer=r.user),
+            "total": self.team.count_memories(query, repo, viewer=r.user),
         }
 
     def events(self, r: Request) -> dict[str, Any]:
@@ -347,11 +372,15 @@ class Api:
             disabled is not None and not isinstance(disabled, bool)
         ):
             raise TeamError("'role' is text and 'disabled' is true or false")
-        return {
-            "user": _public_user(
-                self.team.update_user(int(r.match["id"]), role=role, disabled=disabled, actor=r.user["email"])
-            )
-        }
+        target, who = int(r.match["id"]), r.user["email"]
+        changed = self.team.user(target)
+        # Everything asked for is checked before any of it is done: a request that is refused changes nothing.
+        repos = access_patterns(body["repos"]) if "repos" in body else None
+        if role is not None or disabled is not None or repos is None:
+            changed = self.team.update_user(target, role=role, disabled=disabled, actor=who)
+        if repos is not None:  # which repositories they may work in
+            changed = self.team.set_access(target, repos, actor=who)
+        return {"user": _public_user(changed)}
 
     def new_key(self, r: Request) -> dict[str, Any]:
         target = int(r.match["id"])
@@ -363,13 +392,22 @@ class Api:
     def keys(self, r: Request) -> dict[str, Any]:
         return {"keys": self.team.keys(r.user["id"])}
 
+    def user_keys(self, r: Request) -> dict[str, Any]:
+        """Someone's sign-in keys, for an administrator: what each is called and when it was made and last
+        used, never the key. Each can be revoked by its id."""
+        person = self.team.user(int(r.match["id"]))
+        return {"user": _public_user(person), "keys": self.team.keys(person["id"])}
+
     def revoke_key(self, r: Request) -> dict[str, Any]:
         assert r.actor is not None
         self.team.revoke_key(int(r.match["id"]), r.actor)
         return {}
 
     def rules(self, r: Request) -> dict[str, Any]:
-        return {"rules": self.team.rules()}
+        return {"rules": self.team.rules(r.user)}
+
+    def update_rule(self, r: Request) -> dict[str, Any]:
+        return {"rule": self.team.update_rule(int(r.match["id"]), r.body, r.user["email"])}
 
     def add_rule(self, r: Request) -> dict[str, Any]:
         return {"rule": self.team.add_rule(r.body, r.user["email"])}
@@ -389,7 +427,7 @@ class Api:
         return {"repo": r.match["slug"], "token": self.team.rotate_repo_token(r.match["slug"], r.user["email"])}
 
     def repo_detail(self, r: Request) -> dict[str, Any]:
-        return self.team.repo_detail(r.match["slug"])
+        return self.team.repo_detail(r.match["slug"], r.user)
 
     def remove_repo(self, r: Request) -> dict[str, Any]:
         self.team.remove_repo(r.match["slug"], r.user["email"])
@@ -407,7 +445,7 @@ class Api:
 
     def propose(self, r: Request) -> dict[str, Any]:
         assert r.actor is not None
-        repo = r.actor.repo or self.team.repo(r.match["slug"])
+        repo = r.actor.repo or self.team.repo(r.match["slug"], r.actor.user)
         items = r.body.get("proposals") if isinstance(r.body, dict) else None
         return {"results": self.team.propose(repo, items, r.actor)}
 
@@ -651,6 +689,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not self.app.bad_tokens.allow(self._ip()):
                     raise TeamError("too many requests with a wrong token; wait a few minutes", 429)
                 self._refused = _refused_token(raw.strip())
+            elif actor.user is not None and self.app.keys_refused:
+                # People sign in through the provider only, so that being removed there ends their access.
+                # A repository's token is not a person's key and works as ever.
+                actor, self._refused = None, KEYS_REFUSED
             return actor, False, "", ""
         raw_cookie = self._session_cookie()
         found = self.app.team.session(raw_cookie) if raw_cookie else None
@@ -736,6 +778,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
         headers = {"Set-Cookie": cookie} if cookie else None
         self._send(status, page.encode(), "text/html; charset=utf-8", headers)
 
+    def _by_groups(self, oidc: Oidc, user: dict[str, Any] | None, claims: dict[str, Any]) -> dict[str, Any]:
+        """Apply what the provider's groups say about someone who has just proved who they are: whether
+        they get in at all, and as what. Returns their account, with the role their groups give."""
+        team, email = self.app.team, claims["email"]
+        role = oidc.config.role_for(claims["groups"])
+        if not role:
+            if user is not None:
+                team.end_access(user["id"], "sso", "no group at the provider gives access")
+            raise OidcError("none of your groups at the identity provider gives access to this server")
+        if user is None:
+            if not oidc.config.create_accounts:
+                raise OidcError("you have not been added to this server; ask an administrator")
+            return team.add_user(email, claims["name"], role, actor="sso")
+        try:
+            if user["disabled"] and user["sso_disabled"]:
+                # Shut out here because the provider stopped vouching for them, and now it does again.
+                user = team.update_user(user["id"], role=role, disabled=False, actor="sso")
+            elif user["role"] != role and not user["disabled"]:
+                user = team.update_user(user["id"], role=role, actor="sso")
+        except TeamError:
+            # The only administrator, whose groups no longer say administrator. The provider is not
+            # overruled by letting them in as one, and the server is not left with nobody to run it.
+            team.log("sso", "user.kept", subject=email, detail=f"role not changed to {role}: the only administrator")
+            raise OidcError(
+                "your groups at the identity provider no longer make you an administrator, and you are the only "
+                "one here; map a group to 'admin', or make someone else an administrator first"
+            ) from None
+        return user
+
     def _sso(self, path: str, query: dict[str, str]) -> None:
         oidc, team = self.app.oidc, self.app.team
         if oidc is None:
@@ -760,18 +831,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             claims = oidc.finish(query, self._cookie(self.app.sso_cookie))
             who = claims["email"]
             user = team.user_by_email(claims["email"])
-            if user is None:
+            # After the first sign-in an account belongs to one identity at the provider, not to whoever
+            # the provider later says has that address. That is settled first: what another identity's
+            # groups say changes nothing about the account, and neither does anything else about it.
+            if user is not None and not team.is_identity(user, claims["subject"]):
+                raise OidcError(_OTHER_IDENTITY)
+            if oidc.config.groups_claim:
+                user = self._by_groups(oidc, user, claims)
+            elif user is None:
                 if not oidc.config.allowed_domains:
                     raise OidcError("you have not been added to this server; ask an administrator")
                 user = team.add_user(claims["email"], claims["name"], oidc.config.default_role, actor="sso")
             if user["disabled"]:
                 raise OidcError("your account here has been disabled")
-            # After the first sign-in an account belongs to one identity at the provider, not to whoever
-            # the provider later says has that address.
-            if not team.bind_subject(user["id"], claims["subject"]):
-                raise OidcError(
-                    "this address is linked to a different identity at the provider; ask an administrator to unlink it"
-                )
+            if not team.bind_subject(user["id"], claims["subject"]):  # two first sign-ins at once: one wins
+                raise OidcError(_OTHER_IDENTITY)
             raw, _csrf = team.start_session(user["id"])
             team.log(user["email"], "signin", detail="single sign-on")
             # A page, not a redirect: a SameSite=Strict cookie is not sent on a redirect that began at the
@@ -791,6 +865,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 )
             team.log("anonymous", "signin.failed", subject=who, detail=f"single sign-on: {e}, from {self._ip()}")
             self._page(403, "Sign-in failed", f"Sign-in failed: {e}.")
+
+
+def watch_stale(team: Team, stop: threading.Event, every: float = STALE_CHECK_SECONDS) -> threading.Thread:
+    """Look for repositories that have stopped pushing snapshots: once now, then every `every` seconds until
+    `stop` is set. Each is reported once (see Team.check_stale). The thread is returned so that whoever stops
+    it can wait for a check that is under way."""
+
+    def loop() -> None:
+        while True:
+            try:
+                team.check_stale()
+            except Exception:
+                if not stop.is_set():
+                    traceback.print_exc(file=sys.stderr)
+            if stop.wait(every):
+                return
+
+    thread = threading.Thread(target=loop, name="memscan-team-stale", daemon=True)
+    thread.start()
+    return thread
 
 
 class _Server(http.server.ThreadingHTTPServer):

@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Any
 
 # 2: rule ids are never reused, and a proposal can be 'overridden' (rejected here, in effect in the repository).
-SCHEMA_VERSION = 2
+# 3: each person has the repositories they may work in, an account can be disabled by single sign-on, and a
+#    repository remembers that its missing pushes were reported.
+SCHEMA_VERSION = 3
 
 
 class SchemaError(RuntimeError):
@@ -84,7 +86,9 @@ CREATE TABLE IF NOT EXISTS users(
     role TEXT NOT NULL CHECK(role IN ('admin', 'reviewer', 'member')),
     disabled INTEGER NOT NULL DEFAULT 0,
     created TEXT NOT NULL,
-    subject TEXT NOT NULL DEFAULT ''  -- the identity provider's own id for this person, once they have signed in
+    subject TEXT NOT NULL DEFAULT '',  -- the identity provider's own id for this person, once they have signed in
+    repos TEXT NOT NULL DEFAULT '["*"]',  -- the repositories (name patterns) they may work in; administrators: all
+    sso_disabled INTEGER NOT NULL DEFAULT 0  -- disabled because no group at the provider gives access, not by hand
 );
 
 CREATE TABLE IF NOT EXISTS repos(
@@ -97,7 +101,8 @@ CREATE TABLE IF NOT EXISTS repos(
     gate TEXT NOT NULL DEFAULT 'unknown' CHECK(gate IN ('pass', 'fail', 'unknown')),
     health_score INTEGER,
     health_grade TEXT NOT NULL DEFAULT '',
-    summary TEXT NOT NULL DEFAULT '{}'
+    summary TEXT NOT NULL DEFAULT '{}',
+    stale_alerted TEXT NOT NULL DEFAULT ''  -- when its missing pushes were reported; its next push clears this
 );
 
 -- Secrets are stored as SHA-256 hashes. They are long random strings, so a fast hash is enough.
@@ -222,7 +227,21 @@ def _to_2(conn: sqlite3.Connection) -> None:
     _never_reuse(conn, "proposals", proposals_seq)
 
 
-_MIGRATIONS = {1: _to_2}
+def _add_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    """Add a column to a table that does not have it yet. Rows keep everything they hold."""
+    if column not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def _to_3(conn: sqlite3.Connection) -> None:
+    """Schema 2 to 3: who may work in which repositories, accounts disabled by single sign-on, and whether a
+    repository's missing pushes were reported. Everyone starts with every repository, as before."""
+    _add_column(conn, "users", "repos", "TEXT NOT NULL DEFAULT '[\"*\"]'")
+    _add_column(conn, "users", "sso_disabled", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "repos", "stale_alerted", "TEXT NOT NULL DEFAULT ''")
+
+
+_MIGRATIONS = {1: _to_2, 2: _to_3}
 
 
 class Database:

@@ -102,6 +102,85 @@ class WebAppTests(unittest.TestCase):
         self.assertTrue(seen["skippedLabel"] and seen["skippedReason"] and seen["skippedFlag"])
         self.assertTrue(seen["skippedReopen"])
 
+    def test_a_proposal_is_edited_from_its_sheet_and_the_result_must_be_read_before_it_is_decided(self):
+        seen = self.result["editing"]
+        self.assertTrue(seen["button"] and seen["formShown"])
+        self.assertEqual(seen["focused"], "text", "E opens the form with the text ready to change")
+        self.assertEqual(seen["filledIn"], ["Use tabs.", "src/**"])
+        self.assertTrue(seen["repositoryFixed"], "a proposal is not moved to another repository by editing it")
+        self.assertTrue(seen["badDateStopped"])
+        self.assertEqual(
+            seen["sent"],
+            [
+                {
+                    "path": "/api/proposals/1/edit",
+                    "body": {
+                        "text": "Use tabs in Makefiles.",
+                        "type": "note",
+                        "paths": ["src/**"],
+                        "expires": "2099-01-31",
+                    },
+                }
+            ],
+        )
+        self.assertEqual(seen["hash"], "#/inbox/91", "the edited proposal is a new one, and that is what is shown")
+        self.assertTrue(seen["shown"])
+        self.assertEqual(seen["reviewsAtOnce"], [], "typing in the form, or a key right after saving, decides nothing")
+        self.assertEqual(seen["reviewsLater"], ["91:approve"])
+        self.assertFalse(seen["inboxButton"] or seen["inboxForm"])
+        self.assertTrue(seen["inboxSays"], "an entry in a repository's inbox is edited in the repository")
+
+    def test_a_member_may_edit_what_they_proposed_and_still_gets_no_review_controls(self):
+        seen = self.result["editingAsMember"]
+        self.assertTrue(seen["ownButton"])
+        self.assertEqual(seen["sent"], ["/api/proposals/1/edit"])
+        self.assertFalse(seen["approve"] or seen["reject"] or seen["rejectForm"])
+        self.assertFalse(seen["othersButton"] or seen["othersForm"], "not someone else's proposal")
+        self.assertEqual(seen["reviews"], [])
+
+    def test_an_administrator_sets_a_person_s_repositories_and_revokes_their_keys(self):
+        seen = self.result["peopleAdmin"]
+        self.assertTrue(seen["rosterSaysOnly"])
+        self.assertFalse(seen["panelBefore"])
+        self.assertTrue(seen["panel"])
+        self.assertEqual(seen["access"], "acme/web")
+        self.assertTrue(seen["keyShown"] and seen["noSecret"], "a key's name and dates, never the key")
+        self.assertEqual(seen["saved"], [{"repos": ["acme/web", "acme/api"]}])
+        self.assertTrue(seen["rosterAfter"])
+        self.assertEqual(seen["revoked"], ["/api/keys/7"])
+        self.assertTrue(seen["keyGone"] and seen["closed"])
+
+    def test_a_rule_is_changed_in_place_from_the_rules_page(self):
+        seen = self.result["ruleEditing"]
+        self.assertTrue(seen["title"] and seen["editing"] and seen["selfChecked"])
+        self.assertEqual(seen["filled"], ["acme/*", "docs", "grace@acme.dev", "1", "docs owners"])
+        self.assertEqual(
+            seen["sent"],
+            [
+                {
+                    "path": "/api/rules/3",
+                    "body": {
+                        "repo": "acme/web",
+                        "path": "docs",
+                        "reviewers": ["grace@acme.dev"],
+                        "min_approvals": 1,
+                        "allow_self": True,
+                        "note": "docs owners",
+                    },
+                }
+            ],
+            "the rule is changed where it is, not added again",
+        )
+        self.assertTrue(seen["back"])
+        self.assertTrue(seen["memberSeesRule"])
+        self.assertFalse(seen["memberButtons"])
+
+    def test_a_repository_that_has_stopped_pushing_is_marked(self):
+        self.assertEqual(self.result["quietRepository"], {"lead": True, "row": True, "never": True, "fresh": True})
+
+    def test_where_people_sign_in_through_the_provider_only_no_key_is_asked_for(self):
+        self.assertEqual(self.result["providerOnly"], {"keyField": False, "link": "/auth/oidc/start", "asked": False})
+
     def test_a_member_cannot_decide_or_read_the_audit_log(self):
         seen = self.result["memberView"]
         self.assertFalse(seen["askedForEvents"])

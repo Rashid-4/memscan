@@ -25,6 +25,9 @@ from . import net
 from .core import EMAIL
 
 STATE_SECONDS = 600
+MAX_GROUPS = 1000  # group names read from one sign-in; the token itself is capped well below what this allows
+MAX_GROUP_NAME = 200
+_RANK = {"member": 1, "reviewer": 2, "admin": 3}
 MAX_PENDING = 2000
 
 
@@ -52,6 +55,29 @@ class OidcConfig:
     # Providers that never send the email_verified claim (Microsoft Entra ID) need this off. Only turn it
     # off for a provider where people cannot choose their own address.
     require_verified_email: bool = True
+    # Groups. With `groups_claim` set, the groups the provider lists for a person decide whether they get in
+    # and as what: `roles` maps a group's name to a role, and the highest one wins.
+    groups_claim: str = ""
+    roles: tuple[tuple[str, str], ...] = ()
+    create_accounts: bool = False  # add someone with a mapped group and an allowed domain on first sign-in
+    require: bool = False  # people sign in through the provider only; their sign-in keys are refused
+
+    def role_for(self, groups: list[str]) -> str:
+        """The highest role any of these groups gives, or '' if none of them gives one."""
+        held = set(groups)
+        best = max((_RANK[role] for group, role in self.roles if group in held), default=0)
+        return next((role for role, rank in _RANK.items() if rank == best), "")
+
+
+def group_names(value: Any) -> list[str]:
+    """The group names in a claim, whatever the provider put there. Only a list of strings (or one string)
+    counts; anything else, and any name that is empty or over-long, is left out, and the list is cut at a
+    fixed length. A claim is the provider's word, not a type to rely on."""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    return [g for g in value[:MAX_GROUPS] if isinstance(g, str) and 0 < len(g) <= MAX_GROUP_NAME]
 
 
 @dataclass
@@ -113,7 +139,7 @@ class Oidc:
         endpoint = str(doc["authorization_endpoint"])
         return endpoint + ("&" if "?" in endpoint else "?") + query, binder
 
-    def finish(self, params: dict[str, str], binder: str) -> dict[str, str]:
+    def finish(self, params: dict[str, str], binder: str) -> dict[str, Any]:
         """Exchange the code the provider sent back for the person's verified email and name. `binder` is
         the cookie value this browser was given when it started."""
         with self.lock:
@@ -179,7 +205,12 @@ class Oidc:
         if domains and email.rsplit("@", 1)[1].casefold() not in domains:
             raise OidcError("that email address is not in a domain allowed to sign in here")
         name = claims.get("name")
-        return {"email": email, "name": name if isinstance(name, str) else "", "subject": f"{issuer}|{subject}"}
+        return {
+            "email": email,
+            "name": name if isinstance(name, str) else "",
+            "subject": f"{issuer}|{subject}",
+            "groups": group_names(claims.get(self.config.groups_claim)) if self.config.groups_claim else [],
+        }
 
     @staticmethod
     def _claims(token: str) -> dict[str, Any]:

@@ -28,9 +28,16 @@ trust_proxy = true
 #                                        # leave it out to admit only people an administrator added
 # default_role = "member"                # member | reviewer
 # require_verified_email = false         # only for a provider that never sends email_verified (Entra ID)
+# groups_claim = "groups"                # let the provider's groups decide who gets in, and with which role
+# create_accounts = true                 # with groups: add people who have a mapped group on first sign-in
+# require = true                         # people sign in through the provider only; sign-in keys are refused
+# [oidc.roles]                           # with groups_claim: group name = admin | reviewer | member
+# "memory-admins" = "admin"
+# "engineering" = "member"
 
 # Notifications for new proposals, decisions and a failing or recovered scan.
 # [notify]
 # slack_webhook = "https://hooks.slack.com/services/..."   # or MEMSCAN_TEAM_SLACK_WEBHOOK
 # webhook = "https://example.com/hooks/memscan"            # JSON, signed with X-Memscan-Signature
 # webhook_secret = "..."                                   # or MEMSCAN_TEAM_WEBHOOK_SECRET
+# stale_days = 7                                           # report a repository with no push for this long; 0: never

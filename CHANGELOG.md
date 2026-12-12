@@ -5,7 +5,16 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Team server
+- **Access per repository.** Each person has the repositories they may work in, as names or patterns (`acme/web`, `acme/*`, `*`); everyone starts with all of them and administrators always have all. To anyone else a repository is not there: not in lists, counts, search or rules, and one of its proposals asked for by number answers as a number that was never used does. An approval counts only while its reviewer may still work in the repository. Set under **People → Manage** or with `memscan-team user repos EMAIL PATTERN...`.
+- **A proposal can be edited before it is decided**: its text, kind, paths and an expiry, by a reviewer, an administrator or one of its proposers (**Edit**, or `E`). The result is a new proposal that is scanned again and has no reviews, and whoever edits becomes one of its proposers, so nobody edits a proposal and then gives the one approval it needs. Entries in a repository's inbox are still edited in the repository.
+- **Roles from the identity provider's groups.** With `[oidc] groups_claim` and `[oidc.roles]`, a person's groups decide at every sign-in whether they get in and as what; someone no group vouches for is shut out (account disabled, sessions ended, keys revoked) and let back when one does. `create_accounts` adds people with a mapped group on first sign-in, and `require` makes the provider the only way in for people, so sign-in keys are refused. A different identity holding the same address is refused before its groups are looked at, and the only administrator is never demoted or shut out by a sign-in.
+- **Three more notifications**: `repo.stale` when a repository has not pushed for `[notify] stale_days` (7 unless set), which the Repositories page also shows; `proposal.skipped` when a repository's CI could not carry a decision out, with its reason; and `proposal.overridden` when a repository approved, itself, a text that reviewers rejected. Each is sent once.
+- An administrator can see anyone's sign-in keys (label and dates, never the key) and revoke one in the web app, and a rule can be changed in place, keeping its number.
+- The database is schema 3 and is upgraded in place when the server first opens it. Back it up first: an older server refuses a newer database.
 - The Team server is MIT licensed, like the rest of the repository (`team/LICENSE`). Until now it carried no licence.
+
+### Command line
+- `memscan team apply` carries the expiry reviewers gave a proposal on the Team server. Version 0.3.0 leaves such a decision out and says why (`the decision does not match what was reviewed`); everything else about an edited proposal works with it.
 
 ### Website
 - **One command puts the site online**: `SITE_DOMAIN=... SITE_CONTACT=... docker compose -f site/deploy/compose.yml up -d --build` builds the site for that address, runs its signup server and puts Caddy in front for HTTPS. The address and the contact come from the environment (`MEMSCAN_SITE_URL`, `MEMSCAN_SITE_CONTACT`), so no file is edited, and a value that cannot be right stops the build.

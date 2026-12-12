@@ -217,11 +217,12 @@ ref = "v3"
 
 Review in each repository stops scaling at some point: nobody knows where proposals are waiting or who may approve what. [memscan Team](https://github.com/Rashid-4/memscan/blob/main/docs/team.md) is a server you host yourself that gives an organisation:
 
-- one inbox for proposals from every repository, person and agent;
+- one inbox for proposals from every repository, person and agent, where a proposal can be edited before it is decided;
 - approval rules: which reviewers, and how many, per repository or directory;
+- access per repository: each person sees and works in only the repositories they are given;
 - search across every memory in effect, and an inventory of agent files and MCP servers;
-- the state of every repository's scan;
-- Slack and signed-webhook notifications, single sign-on (OpenID Connect) and an exportable audit log.
+- the state of every repository's scan, and a warning when one stops reporting;
+- Slack and signed-webhook notifications, single sign-on (OpenID Connect, with roles from the provider's groups) and an exportable audit log.
 
 ```bash
 python -m pip install . ./team                                           # the server, from a checkout (it is not on PyPI)

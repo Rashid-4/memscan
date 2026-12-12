@@ -33,11 +33,19 @@ Configuration (team.toml):
     client_secret = "..."                   # or the MEMSCAN_TEAM_OIDC_SECRET environment variable
     allowed_domains = ["acme.dev"]          # people from these domains are added on first sign-in
     default_role = "member"
+    groups_claim = "groups"                 # optional: let the provider's groups decide who gets in, and as what
+    create_accounts = true                  # with groups: add people who have a mapped group on first sign-in
+    require = true                          # people sign in through the provider only; sign-in keys are refused
+
+    [oidc.roles]                            # with groups_claim: group name = role (admin, reviewer or member)
+    "memory-admins" = "admin"
+    "engineering" = "member"
 
     [notify]                                # optional
     slack_webhook = "https://hooks.slack.com/services/..."   # or MEMSCAN_TEAM_SLACK_WEBHOOK
     webhook = "https://example.com/hooks/memscan"
     webhook_secret = "..."                  # or MEMSCAN_TEAM_WEBHOOK_SECRET; signs each delivery
+    stale_days = 7                          # report a repository that has not pushed for this long; 0 never does
 """
 
 from __future__ import annotations
@@ -47,6 +55,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,15 +63,27 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import __version__, net
-from .core import ROLES, Team, TeamError
+from .core import ROLES, Team, TeamError, repos_of
 from .db import Database, SchemaError
 from .notify import Webhooks
 from .oidc import Oidc, OidcConfig
-from .server import App, make_server, run
+from .server import App, make_server, run, watch_stale
 
 _KEYS = {"base_url", "data", "host", "port", "trust_proxy", "oidc", "notify"}
-_OIDC_KEYS = {"issuer", "client_id", "client_secret", "allowed_domains", "default_role", "require_verified_email"}
-_NOTIFY_KEYS = {"slack_webhook", "webhook", "webhook_secret"}
+_OIDC_KEYS = {
+    "issuer",
+    "client_id",
+    "client_secret",
+    "allowed_domains",
+    "default_role",
+    "require_verified_email",
+    "groups_claim",
+    "roles",
+    "create_accounts",
+    "require",
+}
+_NOTIFY_KEYS = {"slack_webhook", "webhook", "webhook_secret", "stale_days"}
+MAX_ROLE_GROUPS = 200  # groups that [oidc.roles] may name
 _DOMAIN = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+\Z"
 )
@@ -81,6 +102,7 @@ class Settings:
     trust_proxy: bool = False
     oidc: OidcConfig | None = None
     notify: dict[str, str] = field(default_factory=dict)
+    stale_days: int = 7
 
 
 def _table(data: dict[str, Any], name: str, allowed: set[str]) -> dict[str, Any]:
@@ -145,8 +167,12 @@ def load_settings(path: str | None, env: dict[str, str] | None = None) -> Settin
         if not isinstance(verified, bool):
             raise ConfigError("[oidc] require_verified_email is true or false")
         s.oidc = OidcConfig(oidc["issuer"], oidc["client_id"], str(secret), tuple(domains), role, verified)
+        _groups(oidc, s.oidc)
 
     notify = _table(data, "notify", _NOTIFY_KEYS)
+    s.stale_days = notify.get("stale_days", 7)
+    if isinstance(s.stale_days, bool) or not isinstance(s.stale_days, int) or not 0 <= s.stale_days <= 3650:
+        raise ConfigError("[notify] stale_days is a number of days from 0 (never report) to 3650")
     s.notify = {
         "slack_url": notify.get("slack_webhook") or env.get("MEMSCAN_TEAM_SLACK_WEBHOOK", ""),
         "webhook_url": notify.get("webhook", ""),
@@ -155,6 +181,41 @@ def load_settings(path: str | None, env: dict[str, str] | None = None) -> Settin
     if not all(isinstance(v, str) for v in s.notify.values()):
         raise ConfigError("[notify] values are text")
     return s
+
+
+def _groups(oidc: dict[str, Any], config: OidcConfig) -> None:
+    """Read and check the settings that let the provider's groups decide who signs in, and whether people
+    may sign in any other way. All of it is checked here, when the server starts."""
+    claim, roles = oidc.get("groups_claim", ""), oidc.get("roles", {})
+    create, require = oidc.get("create_accounts", False), oidc.get("require", False)
+    if not isinstance(create, bool) or not isinstance(require, bool):
+        raise ConfigError("[oidc] create_accounts and require are true or false")
+    if not isinstance(claim, str) or not re.fullmatch(r"[!-~]{1,200}", claim or "x"):
+        raise ConfigError("[oidc] groups_claim is the name of a claim, such as 'groups'")
+    if not isinstance(roles, dict):
+        raise ConfigError("[oidc.roles] is a table of group name = role")
+    if bool(claim) != bool(roles):
+        raise ConfigError(
+            "[oidc] groups_claim and [oidc.roles] go together: the claim that lists a person's groups, and "
+            "which role each group gives"
+        )
+    if len(roles) > MAX_ROLE_GROUPS:
+        raise ConfigError(f"[oidc.roles] names more than {MAX_ROLE_GROUPS} groups")
+    for group, role in roles.items():
+        if not group or len(group) > 200 or not isinstance(role, str) or role not in ROLES:
+            raise ConfigError(
+                "[oidc.roles] maps a group's name (up to 200 characters) to 'admin', 'reviewer' or 'member', "
+                'for example "memory-admins" = "admin"'
+            )
+    if create and not claim:
+        raise ConfigError("[oidc] create_accounts needs groups_claim: a mapped group is what earns an account")
+    if create and not config.allowed_domains:
+        raise ConfigError(
+            "[oidc] create_accounts needs allowed_domains: with a provider other organisations use too, the "
+            "domain is what says an account is yours"
+        )
+    config.groups_claim, config.roles = claim, tuple(sorted(roles.items()))
+    config.create_accounts, config.require = create, require
 
 
 def open_team(settings: Settings, *, with_notifications: bool = False) -> Team:
@@ -186,7 +247,9 @@ def open_team(settings: Settings, *, with_notifications: bool = False) -> Team:
         raise ConfigError(str(e)) from None
     except sqlite3.Error as e:
         raise ConfigError(f"cannot open the database {db_path}: {e}") from None
-    return Team(db, notifier)
+    team = Team(db, notifier)
+    team.stale_days = settings.stale_days
+    return team
 
 
 def build_app(settings: Settings, team: Team) -> App:
@@ -229,6 +292,14 @@ def _parser() -> argparse.ArgumentParser:
     key = user.add_parser("key", help="print a new sign-in key for someone")
     key.add_argument("email", help=email)
     key.add_argument("--label", default="", help="a name for the key, so its owner can tell their keys apart")
+    repos = user.add_parser("repos", help="say which repositories someone may work in")
+    repos.add_argument("email", help=email)
+    repos.add_argument(
+        "repos",
+        nargs="+",
+        metavar="PATTERN",
+        help="a repository's name, or a pattern such as 'acme/*'; '*' is every repository",
+    )
     revoke = user.add_parser("revoke", help="revoke one of someone's sign-in keys")
     revoke.add_argument("email", help=email)
     revoke.add_argument("key", type=int, metavar="NUMBER", help="the key's number, from 'user keys'")
@@ -253,11 +324,20 @@ def _person(team: Team, email: str) -> dict[str, Any]:
     return found
 
 
-def _user_command(team: Team, args: argparse.Namespace) -> None:
+_NO_KEYS = (
+    "Sign-in keys are refused on this server ([oidc] require = true): people sign in through single sign-on, "
+    "and this key will not work."
+)
+
+
+def _user_command(team: Team, args: argparse.Namespace, *, sso_only: bool = False) -> None:
     """People and keys, from the command line. Whatever changes is logged as 'cli'; so is what is read,
-    because the lists name everyone."""
+    because the lists name everyone. `sso_only` is true where sign-in keys are refused for people."""
     if args.action == "add":
         person = team.add_user(args.email, args.name, args.role, actor="cli")
+        if sso_only:
+            print(f"Added {person['email']} as {person['role']}. They sign in through single sign-on.")
+            return
         print(f"Added {person['email']} as {person['role']}. Their sign-in key, shown once:")
         print(team.new_key(person["id"], "first sign-in", actor="cli"))
         return
@@ -266,7 +346,9 @@ def _user_command(team: Team, args: argparse.Namespace) -> None:
         team.log("cli", "user.listed", detail=f"{len(people)} people")
         for u in people:
             state = "disabled" if u["disabled"] else "active"
-            print(f"{u['email']:<40} {u['role']:<9} {state:<9} {u['key_count']} key(s)  {u['name']}".rstrip())
+            line = f"{u['email']:<40} {u['role']:<9} {state:<9} {u['key_count']} key(s)  {u['name']}".rstrip()
+            limited = u["role"] != "admin" and "*" not in repos_of(u)
+            print(line + (f"  (only {' '.join(repos_of(u)) or 'no repository'})" if limited else ""))
         return
     person = _person(team, args.email)
     if args.action == "role":
@@ -279,6 +361,11 @@ def _user_command(team: Team, args: argparse.Namespace) -> None:
             if changed["disabled"]
             else f"{changed['email']} can sign in again."
         )
+    elif args.action == "repos":
+        changed = team.set_access(person["id"], args.repos, actor="cli")
+        print(f"{changed['email']} may work in: {' '.join(repos_of(changed))}")
+        if changed["role"] == "admin":
+            print("They are an administrator, and administrators may work in every repository whatever is set here.")
     elif args.action == "keys":
         keys = team.keys(person["id"])
         team.log("cli", "key.listed", subject=person["email"], detail=f"{len(keys)} key(s)")
@@ -296,6 +383,8 @@ def _user_command(team: Team, args: argparse.Namespace) -> None:
         print(f"Unlinked {person['email']} from its identity at the provider.")
     else:
         print(team.new_key(person["id"], args.label, actor="cli"))
+        if sso_only:
+            print(_NO_KEYS, file=sys.stderr)
 
 
 def _repo_command(team: Team, args: argparse.Namespace) -> None:
@@ -341,7 +430,14 @@ def _serve(settings: Settings, team: Team) -> None:
             "are shared by everyone. Set trust_proxy = true if all traffic comes through your own proxy.",
             file=sys.stderr,
         )
-    run(server, lambda at: print(f"memscan Team at {settings.base_url} (listening on {at})", file=sys.stderr))
+    quiet = threading.Event()
+    watcher = watch_stale(team, quiet) if settings.stale_days else None
+    try:
+        run(server, lambda at: print(f"memscan Team at {settings.base_url} (listening on {at})", file=sys.stderr))
+    finally:
+        quiet.set()
+        if watcher is not None:
+            watcher.join(5.0)  # a check under way finishes before the database is closed
     flush = getattr(team.notifier, "flush", None)
     if callable(flush):
         flush(3.0)  # notifications already queued get a moment to leave
@@ -369,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "serve":
             _serve(settings, team)
         elif args.command == "user":
-            _user_command(team, args)
+            _user_command(team, args, sso_only=bool(settings.oidc and settings.oidc.require))
         elif args.command == "repo":
             _repo_command(team, args)
         elif args.command == "audit":

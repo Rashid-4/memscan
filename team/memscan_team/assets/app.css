@@ -1823,8 +1823,14 @@ textarea {
   justify-content: start;
 }
 
+/* One field as wide as the panel, and the button that saves it. */
+.panel-form.access {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
 .panel-form.person > .button,
-.panel-form.key > .button {
+.panel-form.key > .button,
+.panel-form.access > .button {
   height: 34px;
   margin-top: 25px;
 }
@@ -2374,7 +2380,7 @@ textarea {
 .roster li,
 .roster-head {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 132px 48px 92px 168px;
+  grid-template-columns: minmax(0, 1fr) 132px 48px 92px 236px;
   gap: 12px;
   align-items: center;
   padding: 0 16px;
@@ -2419,6 +2425,60 @@ textarea {
 .roster .off .name,
 .roster .off .num {
   color: var(--graphite);
+}
+
+/* Each person takes two lines where the list itself is narrow: a small window, or a mid-sized one with the
+   rail beside it. It goes by the panel's width, not the window's, so a name is never squeezed to a sliver. */
+.roster-panel {
+  container-type: inline-size;
+}
+
+@container (max-width: 760px) {
+  .roster-head {
+    display: none;
+  }
+
+  .roster li {
+    grid-template-columns: minmax(0, 1fr) 124px;
+    grid-template-areas: "name role" "state buttons";
+    gap: 10px 12px;
+    padding-top: 12px;
+    padding-bottom: 12px;
+  }
+
+  .roster .name {
+    grid-area: name;
+  }
+
+  .roster .select {
+    grid-area: role;
+  }
+
+  .roster .num {
+    display: none;
+  }
+
+  .roster .state {
+    grid-area: state;
+  }
+
+  .roster .buttons {
+    grid-area: buttons;
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}
+
+/* Too narrow for the state and three buttons to share a line: the buttons go under it. */
+@container (max-width: 335px) {
+  .roster li {
+    grid-template-areas: "name role" "state state" "buttons buttons";
+  }
+
+  .roster .buttons {
+    grid-row: 3;
+    justify-content: flex-start;
+  }
 }
 
 .audit li {
@@ -2688,12 +2748,14 @@ mark {
   .form-body,
   .panel-form,
   .panel-form.person,
-  .panel-form.key {
+  .panel-form.key,
+  .panel-form.access {
     grid-template-columns: minmax(0, 1fr);
   }
 
   .panel-form.person > .button,
-  .panel-form.key > .button {
+  .panel-form.key > .button,
+  .panel-form.access > .button {
     justify-self: start;
     margin-top: 0;
   }
@@ -2738,40 +2800,6 @@ mark {
 
   .rules .where {
     grid-column: 1 / -1;
-  }
-
-  .roster-head {
-    display: none;
-  }
-
-  .roster li {
-    grid-template-columns: minmax(0, 1fr) 124px;
-    grid-template-areas: "name role" "state buttons";
-    gap: 10px 12px;
-    padding-top: 12px;
-    padding-bottom: 12px;
-  }
-
-  .roster .name {
-    grid-area: name;
-  }
-
-  .roster .select {
-    grid-area: role;
-  }
-
-  .roster .num {
-    display: none;
-  }
-
-  .roster .state {
-    grid-area: state;
-  }
-
-  .roster .buttons {
-    grid-area: buttons;
-    grid-column: 1 / -1;
-    grid-row: 2;
   }
 
   .audit li {
