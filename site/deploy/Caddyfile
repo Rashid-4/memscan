@@ -1,0 +1,8 @@
+# HTTPS for the memscan website. Caddy obtains and renews the certificate for {$SITE_DOMAIN} by itself and
+# redirects http to https. The site sets its own security headers; Caddy only adds the address it was
+# reached from, which the site uses for its signup rate limit. No access log is kept here: the site keeps
+# one, for 30 days.
+{$SITE_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy site:8080
+}

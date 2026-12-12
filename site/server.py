@@ -4,6 +4,7 @@
     python -P site/server.py --host 0.0.0.0 --port 8080 --db /data/waitlist.sqlite3 --trust-proxy
     python -P site/server.py export --db /data/waitlist.sqlite3 > waitlist.csv
     python -P site/server.py delete someone@example.com --db /data/waitlist.sqlite3
+    python -P site/server.py --access-log /data/access.log     # kept for 30 days, then deleted
 
 Run it behind a TLS-terminating reverse proxy in production (Caddy, nginx, a platform load balancer).
 Security headers come from dist/_headers, the same file Netlify and Cloudflare Pages read.
@@ -19,6 +20,8 @@ import hmac
 import http.server
 import ipaddress
 import json
+import logging
+import logging.handlers
 import mimetypes
 import os
 import re
@@ -192,6 +195,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     store: Store
     limiter: RateLimiter
     trust_proxy: bool
+    access_log: logging.Logger | None = None
 
     # ---- helpers
     def client_ip(self) -> str:
@@ -231,7 +235,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_json(status, {"error": message})
 
     def log_message(self, format: str, *args: Any) -> None:
-        sys.stderr.write(f"{self.log_date_time_string()} {self.client_ip()} {format % args}\n")
+        line = f"{self.log_date_time_string()} {self.client_ip()} {format % args}"
+        if self.access_log is not None:
+            self.access_log.info(line)
+        else:
+            sys.stderr.write(line + "\n")
 
     # ---- static files
     def resolve(self, url_path: str) -> Path | None:
@@ -341,8 +349,24 @@ class _Server(http.server.ThreadingHTTPServer):
         self.server_name, self.server_port = str(self.server_address[0]), int(self.server_address[1])
 
 
+LOG_DAYS = 30  # what the privacy page promises
+
+
+def access_logger(path: Path, days: int = LOG_DAYS) -> logging.Logger:
+    """A log of requests in a file that starts afresh every midnight and is deleted after `days` days, so
+    the retention the privacy page states is something the server does and not something to remember."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = logging.handlers.TimedRotatingFileHandler(path, when="midnight", backupCount=days, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger = logging.getLogger(f"memscan-site-access-{path}")
+    logger.handlers[:] = [handler]
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    return logger
+
+
 def make_server(
-    host: str, port: int, dist: Path, db: Path, trust_proxy: bool = False
+    host: str, port: int, dist: Path, db: Path, trust_proxy: bool = False, access_log: Path | None = None
 ) -> http.server.ThreadingHTTPServer:
     dist = dist.resolve()
     if not (dist / "index.html").exists():
@@ -356,6 +380,7 @@ def make_server(
             "store": Store(db),
             "limiter": RateLimiter(),
             "trust_proxy": trust_proxy,
+            "access_log": access_logger(access_log) if access_log else None,
         },
     )
     return _Server((host, port), handler)
@@ -370,6 +395,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dist", default=str(SITE / "dist"))
     ap.add_argument("--db", default=os.environ.get("MEMSCAN_SITE_DB", str(SITE / "waitlist.sqlite3")))
     ap.add_argument("--trust-proxy", action="store_true", help="use X-Forwarded-For for rate limiting")
+    ap.add_argument(
+        "--access-log",
+        default=os.environ.get("MEMSCAN_SITE_ACCESS_LOG", ""),
+        help=f"write the request log to this file, a new one each day, kept for {LOG_DAYS} days (default: stderr)",
+    )
     args = ap.parse_args(argv)
 
     if args.command == "export":
@@ -397,7 +427,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"unexpected argument: {args.email[:60]}", file=sys.stderr)
         return 2
 
-    server = make_server(args.host, args.port, Path(args.dist), Path(args.db), args.trust_proxy)
+    access_log = Path(args.access_log) if args.access_log else None
+    server = make_server(args.host, args.port, Path(args.dist), Path(args.db), args.trust_proxy, access_log)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
     print(f"serving {args.dist} at http://{args.host}:{server.server_address[1]}", flush=True)
     with contextlib.suppress(KeyboardInterrupt):

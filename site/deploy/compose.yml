@@ -1,0 +1,54 @@
+# The memscan website on one machine, with HTTPS, in one command:
+#
+#   SITE_DOMAIN=example.com SITE_CONTACT=hello@example.com \
+#     docker compose -f site/deploy/compose.yml up -d --build
+#
+# Before that: point the domain's A (and AAAA) record at this machine and open ports 80 and 443.
+# Caddy gets and renews the certificate by itself. Signups and the request log live in the "data" volume;
+# the request log is kept for 30 days, as the privacy page says.
+#
+#   docker compose -f site/deploy/compose.yml exec site python -P site/server.py export   # signups as CSV
+#   docker compose -f site/deploy/compose.yml exec site python -P site/server.py delete someone@example.com
+
+services:
+  site:
+    build:
+      context: ../..
+      dockerfile: site/Dockerfile
+      args:
+        SITE_URL: https://${SITE_DOMAIN:?set SITE_DOMAIN to the site's domain, for example memscan.example}
+        SITE_CONTACT: ${SITE_CONTACT:?set SITE_CONTACT to the address people should write to}
+    restart: unless-stopped
+    volumes:
+      - data:/data
+    expose:
+      - "8080"
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - site
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      SITE_DOMAIN: ${SITE_DOMAIN:?set SITE_DOMAIN to the site's domain}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+volumes:
+  data:
+  caddy-data:
+  caddy-config:

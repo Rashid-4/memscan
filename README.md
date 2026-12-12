@@ -552,9 +552,16 @@ python3 -P site/server.py delete someone@example.com   # remove one signup, for 
 
 - **Built from the code.** The terminal output on the page, the pull request summary, the console demo's data and the playground's first results are produced by running memscan at build time, and the rules page is generated from `memscan.catalog`. They can't drift from the scanner.
 - **Nothing third-party.** Fonts, the Python runtime and the scanner are self-hosted, and the CSP is `default-src 'self'` with no inline scripts or styles.
-- **Settings.** Edit `site/site.toml` before deploying: public URL, repository URL, signup endpoint, contact address and the planned Team price.
-- **Deploying.** `site/dist` is static and works on Netlify or Cloudflare Pages, which read `dist/_headers` for the security headers. Point `waitlist_endpoint` at a backend there. Alternatively, run everything with `docker build -f site/Dockerfile -t memscan-site .` behind a TLS proxy.
-- **Before launch.** Review `site/src/pages/privacy.html`, and set `base_url` and `contact_email` in `site/site.toml` to your real domain and address. The privacy page promises that access logs are kept for at most 30 days: set your host's log retention to match.
+- **Settings.** `site/site.toml` holds the public URL, repository URL, signup endpoint, contact address and the planned Team price. A deployment sets the first and the fourth without editing the file: `MEMSCAN_SITE_URL` and `MEMSCAN_SITE_CONTACT`.
+- **Deploying, in one command.** On a machine with Docker, with the domain's DNS record pointing at it and ports 80 and 443 open:
+
+  ```bash
+  SITE_DOMAIN=example.com SITE_CONTACT=hello@example.com docker compose -f site/deploy/compose.yml up -d --build
+  ```
+
+  That builds the site for that address, runs it with its signup server, and puts Caddy in front, which obtains and renews the HTTPS certificate by itself. Signups and the request log are kept in a volume; `docker compose -f site/deploy/compose.yml exec site python -P site/server.py export` prints the signups as CSV.
+- **Deploying elsewhere.** `site/dist` is static and works on Netlify or Cloudflare Pages, which read `dist/_headers` for the security headers; point `waitlist_endpoint` at a backend there.
+- **Before launch.** Review `site/src/pages/privacy.html`, and make sure the contact address is a mailbox someone reads: it is where deletion requests and security reports go. The privacy page says request logs are kept for 30 days; the server does that itself when it writes them to a file (`--access-log`, which the image turns on), starting a new file each day and deleting the thirty-first.
 
 ## Development
 

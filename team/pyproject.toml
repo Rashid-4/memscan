@@ -8,6 +8,8 @@ dynamic = ["version"]
 description = "Self-hosted review server for memscan: one inbox, approval rules and an audit log for agent memory across repositories"
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = ["memscan-cli>=0.3.0"]
 
 [project.scripts]

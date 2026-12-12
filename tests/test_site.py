@@ -6,6 +6,7 @@ import html
 import http.client
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -321,13 +322,86 @@ class ServerTests(unittest.TestCase):
         self.assertIn("needs the email address", said)
 
 
+class DeploymentTests(unittest.TestCase):
+    def build(self, **env):
+        out = Path(tempfile.mkdtemp(prefix="memscan-deploy-test-"))
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+        with mock.patch.dict(os.environ, env):
+            build.build(out, with_runtime=False)
+        return out
+
+    def test_a_deployment_names_its_own_address_without_editing_a_file(self):
+        out = self.build(MEMSCAN_SITE_URL="https://memory.example", MEMSCAN_SITE_CONTACT="hello@memory.example")
+        home = (out / "index.html").read_text(encoding="utf-8")
+        self.assertIn('rel="canonical" href="https://memory.example/"', home)
+        self.assertNotIn("memscan.dev", home)
+        self.assertIn("mailto:hello@memory.example", (out / "privacy" / "index.html").read_text(encoding="utf-8"))
+        self.assertIn("Contact: mailto:hello@memory.example", (out / ".well-known" / "security.txt").read_text())
+        self.assertIn("https://memory.example/sitemap.xml", (out / "robots.txt").read_text())
+
+    def test_an_address_or_a_contact_that_cannot_be_right_stops_the_build(self):
+        for env, why in (
+            ({"MEMSCAN_SITE_URL": "http://memory.example"}, "must be https"),
+            ({"MEMSCAN_SITE_URL": "https://memory.example/site"}, "no path"),
+            ({"MEMSCAN_SITE_URL": 'https://x.example"><script>'}, "must be https"),
+            ({"MEMSCAN_SITE_CONTACT": "not an address"}, "not an email address"),
+        ):
+            with self.subTest(env=env), self.assertRaises(build.BuildError) as caught:
+                self.build(**env)
+            self.assertIn(why, str(caught.exception))
+
+    def test_the_request_log_is_a_file_that_is_dropped_after_thirty_days(self):
+        tmp = Path(tempfile.mkdtemp(prefix="memscan-log-test-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        dist = self.build()
+        log = tmp / "logs" / "access.log"
+        srv = server.make_server("127.0.0.1", 0, dist, tmp / "db.sqlite3", access_log=log)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+                conn.request("GET", "/privacy/")
+                conn.getresponse().read()
+                conn.close()
+            handler = srv.RequestHandlerClass.access_log.handlers[0]
+            handler.flush()
+            self.assertIn('"GET /privacy/ HTTP/1.1" 200', log.read_text(encoding="utf-8"))
+            self.assertEqual(stderr.getvalue(), "", "requests go to the file, not to the container's own log")
+            self.assertEqual((handler.when, handler.backupCount), ("MIDNIGHT", server.LOG_DAYS))
+            self.assertEqual(server.LOG_DAYS, 30, "the privacy page says thirty days")
+            self.assertIn("up to 30 days", (SITE / "src" / "pages" / "privacy.html").read_text(encoding="utf-8"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            srv.RequestHandlerClass.store.close()
+            for h in srv.RequestHandlerClass.access_log.handlers:
+                h.close()
+
+    def test_the_one_command_deployment_is_wired_together(self):
+        compose = (SITE / "deploy" / "compose.yml").read_text(encoding="utf-8")
+        caddy = (SITE / "deploy" / "Caddyfile").read_text(encoding="utf-8")
+        docker = (SITE / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("SITE_URL: https://${SITE_DOMAIN:?", compose)
+        self.assertIn("SITE_CONTACT: ${SITE_CONTACT:?", compose)
+        self.assertIn("dockerfile: site/Dockerfile", compose)
+        self.assertIn("reverse_proxy site:8080", caddy)
+        self.assertIn("{$SITE_DOMAIN} {", caddy)
+        self.assertIn("ARG SITE_URL", docker)
+        self.assertIn("MEMSCAN_SITE_ACCESS_LOG=/data/logs/access.log", docker)
+        self.assertIn('"--trust-proxy"', docker, "behind Caddy the caller's address is the one Caddy adds")
+        self.assertNotIn("\t", compose)
+
+
 class ContainerBuildTests(unittest.TestCase):
     def test_the_dockerfile_copies_everything_the_build_reads(self):
         # The image builds the site from the paths its Dockerfile copies and nothing else. Do the same
         # here, so a file the build starts to read cannot be forgotten in the Dockerfile.
         repo = SITE.parent
         lines = (SITE / "Dockerfile").read_text(encoding="utf-8").splitlines()
-        stage = lines[: next(i for i, line in enumerate(lines) if line.startswith("FROM ") and i > 6)]
+        stages = [i for i, line in enumerate(lines) if line.startswith("FROM ")]
+        self.assertEqual(len(stages), 2, "a build stage and the image itself")
+        stage = lines[stages[0] : stages[1]]
         copied = [line.split()[1] for line in stage if line.startswith("COPY ")]
         self.assertIn("site", copied)
         with tempfile.TemporaryDirectory(prefix="memscan-image-test-") as tmp:

@@ -1060,9 +1060,19 @@ def build(dist: Path, tgz: Path | None = None, with_runtime: bool = True) -> dic
     """Build the site. with_runtime=False skips the Pyodide runtime (for tests); the playground then shows
     build-time results only."""
     cfg = tomllib.loads((SITE / "site.toml").read_text(encoding="utf-8"))
+    # A deployment names its own address without editing a file: the environment wins over site.toml.
+    for key, name in (("base_url", "MEMSCAN_SITE_URL"), ("contact_email", "MEMSCAN_SITE_CONTACT")):
+        if os.environ.get(name, "").strip():
+            cfg[key] = os.environ[name].strip()
     for key in ("base_url", "repo_url", "waitlist_endpoint", "contact_email", "team_price"):
         if not isinstance(cfg.get(key), str) or not cfg[key]:
             raise BuildError(f"site.toml: '{key}' is required")
+    if not re.fullmatch(r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::\d{1,5})?/?", cfg["base_url"]):
+        raise BuildError("the site's address must be https:// and a host name, with no path: " + cfg["base_url"][:80])
+    if not re.fullmatch(
+        r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", cfg["contact_email"]
+    ):
+        raise BuildError("the contact address is not an email address: " + cfg["contact_email"][:80])
     base_url = cfg["base_url"].rstrip("/")
     holder = re.search(r"^Copyright \(c\) (.+)$", (REPO / "LICENSE").read_text(encoding="utf-8"), re.M)
     if not holder:

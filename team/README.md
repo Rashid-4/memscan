@@ -32,4 +32,4 @@ Tests are in `tests/test_team_*.py` at the repository root and run with the rest
 
 ## Licence
 
-This directory is not part of the `memscan` package on PyPI, and the MIT licence in the repository root has not been extended to it. Decide how the Team server is licensed before distributing it.
+The Team server is MIT licensed, like the rest of this repository: see [LICENSE](LICENSE).

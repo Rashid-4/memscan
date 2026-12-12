@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Team server
+- The Team server is MIT licensed, like the rest of the repository (`team/LICENSE`). Until now it carried no licence.
+
+### Website
+- **One command puts the site online**: `SITE_DOMAIN=... SITE_CONTACT=... docker compose -f site/deploy/compose.yml up -d --build` builds the site for that address, runs its signup server and puts Caddy in front for HTTPS. The address and the contact come from the environment (`MEMSCAN_SITE_URL`, `MEMSCAN_SITE_CONTACT`), so no file is edited, and a value that cannot be right stops the build.
+- The site's server can write its request log to a file that starts afresh each day and is deleted after thirty (`--access-log`), which is the retention the privacy page states. The image turns it on.
+
 ## [0.3.0] - 2026-12-12
 
 Fixes from an end-to-end audit of 0.2.0 by three independent testers (the command line, the Team server, and every claim in the documentation), each with a regression test.
