@@ -366,7 +366,7 @@ def access_logger(path: Path, days: int = LOG_DAYS) -> logging.Logger:
 
 
 def make_server(
-    host: str, port: int, dist: Path, db: Path, trust_proxy: bool = False, access_log: Path | None = None
+    host: str, port: int, dist: Path, db: Path, *, trust_proxy: bool = False, access_log: Path | None = None
 ) -> http.server.ThreadingHTTPServer:
     dist = dist.resolve()
     if not (dist / "index.html").exists():
@@ -428,7 +428,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     access_log = Path(args.access_log) if args.access_log else None
-    server = make_server(args.host, args.port, Path(args.dist), Path(args.db), args.trust_proxy, access_log)
+    server = make_server(
+        args.host, args.port, Path(args.dist), Path(args.db), trust_proxy=args.trust_proxy, access_log=access_log
+    )
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
     print(f"serving {args.dist} at http://{args.host}:{server.server_address[1]}", flush=True)
     with contextlib.suppress(KeyboardInterrupt):
