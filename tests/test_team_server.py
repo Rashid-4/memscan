@@ -19,7 +19,10 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-import helpers  # noqa: F401  (puts src/ and team/ on the path)
+import helpers  # puts src/ and team/ on the path
+
+helpers.needs("team", "memscan_team")
+
 from memscan_team import __main__ as team_main
 from memscan_team import net
 from memscan_team.core import Actor

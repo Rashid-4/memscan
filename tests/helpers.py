@@ -7,6 +7,7 @@ import os
 import shutil
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 
 # The package under src/ and the Team server under team/ are imported straight from the checkout.
@@ -18,6 +19,14 @@ for _path in (str(SRC.parent / "team"), str(SRC)):
 from memscan.cli import main
 from memscan.discovery import discover
 from memscan.engine import scan_files
+
+
+def needs(*parts: str) -> None:
+    """Skip the test module that calls this when the part of the checkout it tests is not there.
+
+    The source archive on PyPI holds the package and its tests, not the Team server or the website."""
+    if not SRC.parent.joinpath(*parts).exists():
+        raise unittest.SkipTest(f"needs {'/'.join(parts)}, which is not in this tree")
 
 
 def tag(s: str) -> str:

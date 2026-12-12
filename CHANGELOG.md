@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
 ### Added
 - **memscan Team**, a self-hosted server for reviewing memory across repositories (`team/`, documented in `docs/team.md`).
   - An organisation-wide inbox: proposals from every connected repository's inbox, from people (`memscan team propose`, or the web app) and from agents (`memscan serve --team`).

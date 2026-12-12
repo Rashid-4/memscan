@@ -17,7 +17,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from helpers import FAKE, run_cli, tag
+from helpers import FAKE, needs, run_cli, tag
+
+needs("team", "memscan_team")
+
 from memscan.cli_team import workflow_text
 from memscan.config import TeamConfig
 from memscan.memory import store as store_mod

@@ -15,6 +15,8 @@ from pathlib import Path
 import helpers
 from memscan.catalog import RULES
 
+helpers.needs("site", "build.py")
+
 SITE = Path(__file__).resolve().parents[1] / "site"
 sys.path.insert(0, str(SITE))
 

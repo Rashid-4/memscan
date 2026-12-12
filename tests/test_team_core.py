@@ -8,7 +8,10 @@ import time
 import unittest
 from pathlib import Path
 
-from helpers import FAKE, tag
+from helpers import FAKE, needs, tag
+
+needs("team", "memscan_team")
+
 from memscan.memory.entry import fingerprint
 from memscan_team.core import Actor, TeamError
 from memscan_team.db import Database

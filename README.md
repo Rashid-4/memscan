@@ -46,17 +46,20 @@ The two problems have one fix: treat what agents remember like code. Put it in t
 
 ## Install
 
-memscan is not on PyPI yet. From a checkout:
+memscan needs Python 3.11 or newer and has no dependencies. Install it as a standalone command:
 
 ```bash
-pip install .
+pipx install memscan
 ```
 
-Or run it without installing:
+Or run it once without installing:
 
 ```bash
-PYTHONPATH=src python3 -P -m memscan
+pipx run memscan
+uvx memscan
 ```
+
+Check the install with `memscan --version`. It should print `memscan 0.2.0`.
 
 ## Reviewed memory
 
@@ -133,7 +136,7 @@ Set `agents` under `[memory]` in `.memscan.toml`. The default is `["agents-md", 
 
 Agents read each other's files, so memscan works out what each one already receives and never writes the same memory to two files one agent loads. For example, Claude Code 2.1.277+ reads `AGENTS.md` itself when there is no `CLAUDE.md`; in that case no separate Claude file is written.
 
-The formats and the vendor pages they were checked against are in [docs/agent-formats.md](docs/agent-formats.md).
+The formats and the vendor pages they were checked against are in [docs/agent-formats.md](https://github.com/Rashid-4/memscan/blob/main/docs/agent-formats.md).
 
 memscan only rewrites files it names `memscan-*` and the text between its markers. Output is ordered by title and independent of the date, so branches that each add a memory merge cleanly and `sync --check` is reproducible.
 
@@ -196,7 +199,7 @@ ref = "v3"
 
 ### Team server
 
-Review in each repository stops scaling at some point: nobody knows where proposals are waiting or who may approve what. [memscan Team](docs/team.md) is a server you host yourself that gives an organisation:
+Review in each repository stops scaling at some point: nobody knows where proposals are waiting or who may approve what. [memscan Team](https://github.com/Rashid-4/memscan/blob/main/docs/team.md) is a server you host yourself that gives an organisation:
 
 - one inbox for proposals from every repository, person and agent;
 - approval rules: which reviewers, and how many, per repository or directory;
@@ -212,7 +215,7 @@ memscan team init --url https://memory.example.com --repo acme/web      # in eac
 memscan team propose "Use pnpm, not npm."                                # or from an agent: memscan serve --team
 ```
 
-Git stays the source of truth. A repository's CI tells the server what its agents are told (`memscan team push`) and fetches the reviewers' decisions (`memscan team apply`), which become an ordinary pull request. The server holds no repository credentials, and the repository treats what it sends as untrusted: a decision applies only to exactly the text that was reviewed, and only if it passes the repository's own scan. It is one Python process and one SQLite file, with no dependencies beyond memscan. Setup, rules, single sign-on and the security model are in [docs/team.md](docs/team.md).
+Git stays the source of truth. A repository's CI tells the server what its agents are told (`memscan team push`) and fetches the reviewers' decisions (`memscan team apply`), which become an ordinary pull request. The server holds no repository credentials, and the repository treats what it sends as untrusted: a decision applies only to exactly the text that was reviewed, and only if it passes the repository's own scan. It is one Python process and one SQLite file, with no dependencies beyond memscan. Setup, rules, single sign-on and the security model are in [docs/team.md](https://github.com/Rashid-4/memscan/blob/main/docs/team.md).
 
 ## The scanner
 
@@ -523,7 +526,7 @@ mypy && MYPYPATH=src mypy --strict site/build.py site/server.py && MYPYPATH=src:
 
 The tests build their fixtures in temp directories. Fake credentials are assembled at runtime and invisible characters are written as `\u` escapes, so no source file contains a literal token or hidden character. `tests/test_performance.py` feeds every detector pathological inputs and fails if any of them is super-linear.
 
-Releases are built and published by `.github/workflows/release.yml` when a `v*` tag matching `memscan.__version__` is pushed. It uses PyPI trusted publishing, so no token is stored in the repository. See [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md).
+Releases are built and published by `.github/workflows/release.yml` when a `v*` tag matching `memscan.__version__` is pushed. It uses PyPI trusted publishing, so no token is stored in the repository. See [CHANGELOG.md](https://github.com/Rashid-4/memscan/blob/main/CHANGELOG.md) and [SECURITY.md](https://github.com/Rashid-4/memscan/blob/main/SECURITY.md).
 
 ## License
 

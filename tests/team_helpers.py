@@ -10,7 +10,10 @@ import threading
 from pathlib import Path
 from typing import Any
 
-import helpers  # noqa: F401  (puts src/ and team/ on the path)
+import helpers  # puts src/ and team/ on the path
+
+helpers.needs("team", "memscan_team")
+
 from memscan_team.core import Team
 from memscan_team.db import Database
 from memscan_team.server import App, make_server
