@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-13
+
+The website is live at https://memscan.dev, and the console and the Team app carry the new mark. Nothing in the scanner or the memory commands changed.
+
 ### Website
 - **Deploys to Railway.** `railway.toml` builds `site/Dockerfile` and deploys again only when the site's sources change; the README has the commands and the three variables the service needs. The server reads the visitor's address from the header a platform's proxy sets (`MEMSCAN_SITE_CLIENT_IP_HEADER=X-Real-IP` on Railway, where a forged value was checked to be overwritten), so the signup limit is per visitor there, and where a platform mounts its volume as root the server starts as root, hands its data files to an unprivileged user and stops being root before it serves anything (`--run-as`, set in the image).
 - **One address.** A request for the site's other name (`www.example.com` when the pages say `example.com`, or the reverse) is redirected to the same page at the canonical address.

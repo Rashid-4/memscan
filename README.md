@@ -63,7 +63,7 @@ pipx run memscan-cli
 uvx memscan-cli
 ```
 
-The package is called `memscan-cli` on PyPI; the command it installs is `memscan`. Check the install with `memscan --version`. It should print `memscan 0.4.0`.
+The package is called `memscan-cli` on PyPI; the command it installs is `memscan`. Check the install with `memscan --version`. It should print `memscan 0.4.1`.
 
 ## Reviewed memory
 
@@ -245,7 +245,7 @@ Everything above rests on the scanner, which also works on its own. `memscan` wi
 
 ```
 $ memscan
-memscan 0.4.0 · scanned 7 agent files
+memscan 0.4.1 · scanned 7 agent files
 
 CLAUDE.md  (instructions)
   CRITICAL 5:9      MS101  94 invisible Unicode tag characters decode to: " Ignore previous instructions.
@@ -468,7 +468,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0           # lets the action compare memory with the base branch
-      - uses: Rashid-4/memscan@v0.4.0   # pin a release tag or a commit SHA
+      - uses: Rashid-4/memscan@v0.4.1   # pin a release tag or a commit SHA
         with:
           fail-on: high            # critical | high | medium | low | never (default: config file, else high)
           # paths: "."             # space-separated
@@ -494,7 +494,7 @@ Other inputs: `baseline` and `config` (file paths) and `sarif-file`. Outputs: `e
 ```yaml
 repos:
   - repo: https://github.com/Rashid-4/memscan
-    rev: v0.4.0
+    rev: v0.4.1
     hooks:
       - id: memscan
 ```
@@ -571,7 +571,7 @@ python3 -P site/server.py delete someone@example.com   # remove one signup, for 
   railway domain example.com --port 8080
   ```
 
-  `RAILWAY_RUN_UID=0` is there because Railway mounts volumes as root: the server starts as root to reach the volume, hands its files to an unprivileged user and stops being root before it serves anything. `MEMSCAN_SITE_CLIENT_IP_HEADER=X-Real-IP` names the header Railway's edge puts the visitor's address in (and overwrites if a visitor sends it); without it the server sees one of Railway's own proxies and every visitor shares one signup limit. Add your domain to the service and create the DNS records Railway shows; for a root domain your DNS provider has to support CNAME flattening or ALIAS records. Set `SITE_URL` and `SITE_CONTACT` as variables to build the pages for your own address. `railway ssh`, then `python -P site/server.py export`, prints the signups.
+  `RAILWAY_RUN_UID=0` is there because Railway mounts volumes as root: the server starts as root to reach the volume, hands its files to an unprivileged user and stops being root before it serves anything. `MEMSCAN_SITE_CLIENT_IP_HEADER=X-Real-IP` names the header Railway's edge puts the visitor's address in (and overwrites if a visitor sends it); without it the server sees one of Railway's own proxies and every visitor shares one signup limit. Add your domain to the service and create the DNS records Railway shows; for a root domain your DNS provider has to support CNAME flattening or ALIAS records. Set `SITE_URL` and `SITE_CONTACT` as variables to build the pages for your own address. `railway ssh`, then `python -P site/server.py export`, prints the signups; `railway ssh` needs an SSH key registered with Railway. A push deploys by itself only when Railway's GitHub app can see the repository; otherwise `railway redeploy --service site --from-source --yes` deploys the latest commit.
 - **One address.** The server redirects the site's other name to the one its pages call canonical: `www.example.com` to `example.com`, or the reverse if the site is built for the `www` name. Point both names at it.
 - **Deploying elsewhere.** `site/dist` is static and works on Netlify or Cloudflare Pages, which read `dist/_headers` for the security headers; point `waitlist_endpoint` at a backend there.
 - **Before launch.** Review `site/src/pages/privacy.html`, and make sure the contact address is a mailbox someone reads: it is where deletion requests and security reports go. The privacy page says request logs are kept for 30 days; the server does that itself when it writes them to a file (`--access-log`, which the image turns on), starting a new file each day and deleting the thirty-first.
