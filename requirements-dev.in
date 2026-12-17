@@ -1,6 +1,6 @@
 # Development and release tooling. Regenerate requirements-dev.txt with:
 #   uv pip compile requirements-dev.in --generate-hashes --universal --python-version 3.11 -o requirements-dev.txt
-ruff==0.17.6
+ruff==0.17.7
 mypy==2.4.1
 coverage==7.18.0
 build==1.6.1
